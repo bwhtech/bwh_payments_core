@@ -37,6 +37,8 @@ class WebhookEvent(GatewayResult):
 	refund_amount: float | None = None
 	# The settled payment's id, which finds the request for a refund raised outside this app.
 	transaction_ref: str | None = None
+	# When the gateway echoes a signed request name, webhook handling verifies it matches the matched row.
+	reference: str | None = None
 
 	@model_validator(mode="after")
 	def require_session_or_refund(self):

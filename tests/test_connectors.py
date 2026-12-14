@@ -4,6 +4,8 @@ import inspect
 import pytest
 from gateways import make_gateway
 
+from bwh_payments_core.connectors.mpesa.gateway import MpesaGateway
+from bwh_payments_core.connectors.mpesa.stub import StubMpesaClient
 from bwh_payments_core.connectors.razorpay.gateway import RazorpayGateway
 from bwh_payments_core.connectors.razorpay.stub import StubRazorpayClient
 from bwh_payments_core.connectors.stripe.gateway import StripeGateway
@@ -19,6 +21,7 @@ GATEWAYS = {
 	RazorpayGateway: StubRazorpayClient,
 	TelrGateway: StubTelrClient,
 	TabbyGateway: StubTabbyClient,
+	MpesaGateway: StubMpesaClient,
 }
 # Provided by the host's Document, not by a field.
 HOST_METHODS = {"get_password"}
@@ -57,6 +60,7 @@ def test_every_connector_describes_itself_for_a_settings_screen(gateway_class):
 def test_a_connector_logo_ships_with_the_package():
 	assert get_logo_path(RazorpayGateway.logo_file).read_text().lstrip().startswith("<?xml")
 	assert get_logo_path(RazorpayGateway.logo_dark_file).is_file()
+	assert get_logo_path(MpesaGateway.logo_file).read_text().lstrip().startswith("<?xml")
 
 
 @pytest.mark.parametrize("file_name", ["missing.svg", "../__init__.py", "__init__.py"])

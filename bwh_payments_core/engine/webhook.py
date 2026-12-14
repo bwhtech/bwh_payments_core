@@ -43,6 +43,14 @@ def handle(doctypes: Doctypes = DEFAULT_DOCTYPES):
 		log_webhook(gateway, event=event, status="Failed", doctypes=doctypes)
 		return WEBHOOK_ACCEPTED
 
+	if event.reference and request_name != event.reference:
+		frappe.log_error(
+			title=f"{gateway} webhook reference mismatch",
+			message=f"Webhook reference: {event.reference}, matched request: {request_name}",
+		)
+		log_webhook(gateway, event=event, status="Failed", doctypes=doctypes)
+		return reject()
+
 	payment_request = frappe.get_doc(doctypes.payment_request, request_name)
 	if payment_request.gateway != gateway:
 		frappe.log_error(
@@ -141,7 +149,7 @@ def apply_event_as_administrator(payment_request, event: WebhookEvent):
 		elif event.sync_status:
 			payment_request.sync_status()
 		else:
-			payment_request.apply_webhook_status(event.status, event.event_id)
+			payment_request.apply_webhook_status(event.status, event.event_id, event.transaction_ref)
 
 
 def apply_refund_event(payment_request, event: WebhookEvent):
