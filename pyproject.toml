@@ -1,6 +1,6 @@
 [project]
 name = "bwh-payments-core"
-version = "0.2.0"
+version = "0.2.1"
 authors = [
     { name = "developers@buildwithhussain.com", email = "developers@buildwithhussain.com"}
 ]

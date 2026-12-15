@@ -24,7 +24,7 @@ GATEWAYS = {
 	MpesaGateway: StubMpesaClient,
 }
 # Provided by the host's Document, not by a field.
-HOST_METHODS = {"get_password"}
+HOST_METHODS = {"get_password", "is_dummy_password"}
 
 
 def get_fields_read(gateway_class) -> set[str]:

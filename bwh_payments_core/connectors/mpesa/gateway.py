@@ -11,38 +11,43 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import frappe
 from frappe import _
-from frappe.utils.data import flt
+from frappe.utils.data import cstr, flt
 
-from bwh_payments_core.connectors.mpesa.base import BaseMpesaClient
+from bwh_payments_core.connectors.mpesa.base import BaseMpesaClient, MpesaCredentialsError
 from bwh_payments_core.connectors.mpesa.live import LiveMpesaClient
+from bwh_payments_core.connectors.mpesa.results import (
+	MPESA_NO_DEBIT_REASONS,
+	MPESA_RESULT_STATUS_MAP,
+	MPESA_RESULT_TABLE,
+	MpesaResult,
+	get_mpesa_result,
+)
 from bwh_payments_core.connectors.mpesa.stub import StubMpesaClient
 from bwh_payments_core.contract import PaymentGatewayBase
 from bwh_payments_core.currency import validate_transaction_currency
-from bwh_payments_core.models import CheckoutSession, RefundResult, WebhookEvent
+from bwh_payments_core.models import CheckoutSession, PaymentResult, RefundResult, WebhookEvent
 from bwh_payments_core.utils import add_reference_id
 
 MPESA_SUPPORTED_CURRENCIES = ("KES",)
 EAT_TIMEZONE = datetime.timezone(datetime.timedelta(hours=3))
 
-KENYAN_MOBILE = re.compile(r"254[17]\d{8}")
+KENYAN_MOBILE = re.compile(r"254[17]\d{8}", re.ASCII)
 PHONE_INPUT_LIMIT = 20
 ACCOUNT_REFERENCE_LIMIT = 12
 TRANSACTION_DESC_LIMIT = 13
+SANDBOX_SHORTCODE = "174379"
+DIGITS = re.compile(r"[0-9]+")
+PASSKEY_SHAPE = re.compile(r"[0-9a-fA-F]{64}")
+BASE64_TEXT = re.compile(r"[A-Za-z0-9+/]+={1,2}")
+SECURITY_CREDENTIAL_MIN_LENGTH = 300
 
-# Daraja STK Push / Query result codes. Anything non-zero outside these is a failed payment.
-MPESA_RESULT_STATUS_MAP = {
-	"0": "Paid",
-	"1032": "Cancelled",
-	"1037": "Expired",
-	"1025": "Expired",
-	"1019": "Expired",
-}
-
+PAY_BILL = "CustomerPayBillOnline"
+BUY_GOODS = "CustomerBuyGoodsOnline"
 TRANSACTION_TYPE_MAP = {
-	"pay bill": "CustomerPayBillOnline",
-	"customerpaybillonline": "CustomerPayBillOnline",
-	"buy goods": "CustomerBuyGoodsOnline",
-	"customerbuygoodsonline": "CustomerBuyGoodsOnline",
+	"pay bill": PAY_BILL,
+	"customerpaybillonline": PAY_BILL,
+	"buy goods": BUY_GOODS,
+	"customerbuygoodsonline": BUY_GOODS,
 }
 
 MPESA_TOKEN_HEADER = "X-Mpesa-Webhook-Token"
@@ -66,19 +71,86 @@ class MpesaGateway(PaymentGatewayBase):
 	logo_file = "mpesa.svg"
 	description = "Mobile money STK Push. Kenya."
 	docs_url = "https://developer.safaricom.co.ke/"
+	collects_phone = True
+	receipt_label = "M-Pesa receipt"
+	verify_late_payment = True
+	# The prompt lasts about a minute; Daraja can still say 4999 long after.
+	pending_timeout_seconds = 900
 
 	def get_gateway_name(self) -> str:
 		return "M-Pesa"
 
-	def get_client(self) -> BaseMpesaClient:
-		if frappe.in_test:
-			return StubMpesaClient()
-
-		return LiveMpesaClient(
+	def get_client(self, test_mode: bool | None = None) -> BaseMpesaClient:
+		"""With `test_mode`, use that Safaricom environment instead of the saved one."""
+		client_class = StubMpesaClient if frappe.in_test else LiveMpesaClient
+		return client_class(
 			self.consumer_key,
 			self.get_password("consumer_secret"),
-			bool(self.test_mode),
+			bool(self.test_mode) if test_mode is None else test_mode,
 		)
+
+	def test_connection(self) -> dict:
+		"""Request one OAuth token. The passkey and shortcode are checked on the first payment."""
+		if problem := get_credential_problem(self.consumer_key, self.get_password("consumer_secret")):
+			frappe.throw(problem, exc=MpesaCredentialsError)
+
+		client = self.get_client()
+		try:
+			client.get_access_token(refresh=True)
+		except MpesaCredentialsError:
+			if self.has_access_in_other_environment():
+				frappe.clear_last_message()
+				frappe.throw(get_environment_mismatch_message(client.test_mode), exc=MpesaCredentialsError)
+			raise
+
+		return {
+			"environment": client.environment,
+			"note": _("M-Pesa checks the passkey and shortcode on the first payment."),
+		}
+
+	def has_access_in_other_environment(self) -> bool:
+		try:
+			self.get_client(test_mode=not self.test_mode).get_access_token(refresh=True)
+		except frappe.ValidationError:
+			frappe.clear_last_message()
+			return False
+		return True
+
+	def validate_mpesa_settings(self):
+		"""Refuse settings Daraja would reject. Masked passwords are not checked."""
+		self.validate_mpesa_numbers()
+
+		secret = cstr(self.consumer_secret)
+		if secret and not self.is_dummy_password(secret):
+			if problem := get_credential_problem(self.consumer_key, secret):
+				frappe.throw(problem, exc=MpesaCredentialsError)
+
+		passkey = cstr(self.online_passkey).strip()
+		if passkey and not self.is_dummy_password(passkey) and not PASSKEY_SHAPE.fullmatch(passkey):
+			frappe.msgprint(
+				_(
+					"The Online Passkey usually has 64 characters (0-9 and a-f). Make sure that you copied"
+					" all of it."
+				),
+				indicator="orange",
+			)
+
+	def validate_mpesa_numbers(self):
+		shortcode = cstr(self.business_shortcode).strip()
+		till_number = cstr(self.till_number).strip()
+		if shortcode and not DIGITS.fullmatch(shortcode):
+			frappe.throw(_("The Business Shortcode must contain only digits."))
+		if till_number and not DIGITS.fullmatch(till_number):
+			frappe.throw(_("The Till Number must contain only digits."))
+		if get_daraja_transaction_type(self.transaction_type) == BUY_GOODS:
+			self.get_till_number()
+		if not self.test_mode and shortcode == SANDBOX_SHORTCODE:
+			frappe.throw(
+				_(
+					"174379 is the Daraja sandbox shortcode. Enter your Paybill or Store Number, or turn on"
+					" Test Mode."
+				)
+			)
 
 	def create_session(
 		self,
@@ -95,11 +167,7 @@ class MpesaGateway(PaymentGatewayBase):
 		whole_amount = format_mpesa_amount(amount)
 		shortcode = self.get_business_shortcode()
 		transaction_type = get_daraja_transaction_type(self.transaction_type)
-		party_b = (
-			str(self.till_number).strip()
-			if transaction_type == "CustomerBuyGoodsOnline" and self.till_number
-			else shortcode
-		)
+		party_b = self.get_till_number() if transaction_type == BUY_GOODS else shortcode
 		timestamp = get_daraja_timestamp()
 		password = build_daraja_password(shortcode, self.get_password("online_passkey"), timestamp)
 		callback_url = self.build_callback_url(reference)
@@ -127,6 +195,9 @@ class MpesaGateway(PaymentGatewayBase):
 		)
 
 	def get_payment_status(self, session_id: str) -> str:
+		return self.get_payment_result(session_id).status
+
+	def get_payment_result(self, session_id: str) -> PaymentResult:
 		shortcode = self.get_business_shortcode()
 		timestamp = get_daraja_timestamp()
 		password = build_daraja_password(shortcode, self.get_password("online_passkey"), timestamp)
@@ -138,7 +209,13 @@ class MpesaGateway(PaymentGatewayBase):
 				"CheckoutRequestID": session_id,
 			}
 		)
-		return map_result_code(result.result_code)
+		mpesa_result = get_mpesa_result(result.result_code, result.result_desc, is_callback=False)
+		return PaymentResult(
+			status=mpesa_result.status,
+			reason_code=mpesa_result.reason_code,
+			gateway_code=mpesa_result.gateway_code,
+			gateway_message=mpesa_result.gateway_message,
+		)
 
 	def handle_webhook(self, payload: bytes, headers: dict) -> WebhookEvent | None:
 		webhook_secret = self.get_password("webhook_secret")
@@ -167,17 +244,25 @@ class MpesaGateway(PaymentGatewayBase):
 		if isinstance(result_code, bool) or not isinstance(result_code, (int, str)):
 			frappe.throw(_("M-Pesa callback carried no ResultCode"))
 
-		status = map_result_code(result_code)
-		receipt = get_callback_item(stk_callback, "MpesaReceiptNumber") if status == "Paid" else None
+		result = get_mpesa_result(result_code, stk_callback.get("ResultDesc"), is_callback=True)
+		event = {
+			"session_id": checkout_request_id.strip(),
+			"status": result.status,
+			"event_id": get_webhook_event_id(checkout_request_id.strip(), result_code),
+			"reference": reference,
+		}
+		if result.status != "Paid":
+			# A failure moves no money, so the signed callback applies directly.
+			return WebhookEvent(
+				**event,
+				reason_code=result.reason_code,
+				gateway_code=result.gateway_code,
+				gateway_message=result.gateway_message,
+			)
+
+		receipt = get_callback_item(stk_callback, "MpesaReceiptNumber")
 		# Daraja callbacks are unsigned, so sync_status verifies settlement directly with Safaricom.
-		return WebhookEvent(
-			session_id=checkout_request_id.strip(),
-			status=status,
-			sync_status=True,
-			event_id=get_webhook_event_id(checkout_request_id.strip(), result_code),
-			transaction_ref=str(receipt) if receipt else None,
-			reference=reference,
-		)
+		return WebhookEvent(**event, sync_status=True, transaction_ref=str(receipt) if receipt else None)
 
 	def refund_payment(self, session_id: str, amount: float, currency: str | None = None) -> RefundResult:
 		frappe.throw(
@@ -189,6 +274,17 @@ class MpesaGateway(PaymentGatewayBase):
 
 	def supported_currencies(self) -> tuple[str, ...]:
 		return MPESA_SUPPORTED_CURRENCIES
+
+	def get_till_number(self) -> str:
+		till_number = cstr(self.till_number).strip()
+		if not till_number:
+			frappe.throw(
+				_(
+					"Enter the Till Number to use Buy Goods. If your till and store number are the same,"
+					" enter the number in both fields."
+				)
+			)
+		return till_number
 
 	def get_business_shortcode(self) -> str:
 		shortcode = str(self.business_shortcode or "").strip()
@@ -228,12 +324,13 @@ def validate_mpesa_currency(currency: str):
 		)
 
 
-def format_mpesa_phone(phone: str | None) -> str:
-	raw = str(phone or "").strip()
-	if len(raw) > PHONE_INPUT_LIMIT:
-		frappe.throw(_("Enter a valid Kenyan mobile number (e.g. 0712 345 678) to pay with M-Pesa."))
+def normalize_mpesa_phone(phone: str | None) -> str | None:
+	"""The 2547XXXXXXXX or 2541XXXXXXXX form of a Kenyan mobile number, or None."""
+	raw = cstr(phone).strip()
+	if not raw or len(raw) > PHONE_INPUT_LIMIT:
+		return None
 
-	digits = re.sub(r"\D", "", raw)
+	digits = re.sub(r"\D", "", raw, flags=re.ASCII)
 	if digits.startswith("2540") and len(digits) == 13:
 		digits = "254" + digits[4:]
 	elif digits.startswith("0") and len(digits) == 10:
@@ -241,9 +338,60 @@ def format_mpesa_phone(phone: str | None) -> str:
 	elif len(digits) == 9 and digits[0] in ("1", "7"):
 		digits = "254" + digits
 
-	if not KENYAN_MOBILE.fullmatch(digits):
-		frappe.throw(_("Enter a valid Kenyan mobile number (e.g. 0712 345 678) to pay with M-Pesa."))
-	return digits
+	return digits if KENYAN_MOBILE.fullmatch(digits) else None
+
+
+def format_mpesa_phone(phone: str | None) -> str:
+	if not cstr(phone).strip():
+		frappe.throw(_("Enter your M-Pesa phone number."))
+	if msisdn := normalize_mpesa_phone(phone):
+		return msisdn
+	frappe.throw(_("Enter a Kenyan mobile number, for example 0712 345 678."))
+
+
+def format_mpesa_phone_for_display(phone: str | None) -> str:
+	"""0708 374 149. A number that is not a Kenyan mobile number comes back unchanged."""
+	msisdn = normalize_mpesa_phone(phone)
+	if not msisdn:
+		return cstr(phone).strip()
+	local = f"0{msisdn[3:]}"
+	return f"{local[:4]} {local[4:7]} {local[7:]}"
+
+
+def mask_mpesa_phone(phone: str | None) -> str:
+	"""0708 ••• 149. A number that is not a Kenyan mobile number gives an empty string."""
+	msisdn = normalize_mpesa_phone(phone)
+	if not msisdn:
+		return ""
+	local = f"0{msisdn[3:]}"
+	return f"{local[:4]} ••• {local[7:]}"
+
+
+def get_credential_problem(consumer_key: str | None, consumer_secret: str | None) -> str | None:
+	"""Catch keys pasted from the wrong Daraja field, with no network call."""
+	key = cstr(consumer_key).strip()
+	secret = cstr(consumer_secret).strip()
+	if len(secret) >= SECURITY_CREDENTIAL_MIN_LENGTH and BASE64_TEXT.fullmatch(secret):
+		return _(
+			"The Consumer Secret looks like a Security Credential. Use the Consumer Secret of your app on"
+			" the Daraja portal (My Apps)."
+		)
+	if key and key == secret:
+		return _(
+			"The Consumer Key and Consumer Secret are the same. Copy each value again from the Daraja portal."
+		)
+	return None
+
+
+def get_environment_mismatch_message(test_mode: bool) -> str:
+	if test_mode:
+		return _(
+			"These keys belong to a Production app, but Test Mode is on. Turn off Test Mode to take real payments."
+		)
+	return _(
+		"These keys belong to the Daraja sandbox, but Test Mode is off. Turn on Test Mode, or use the keys"
+		" of your Production app."
+	)
 
 
 def format_mpesa_amount(amount: float) -> int:
@@ -254,8 +402,11 @@ def format_mpesa_amount(amount: float) -> int:
 
 
 def get_daraja_transaction_type(transaction_type: str | None) -> str:
-	key = (transaction_type or "").strip().casefold()
-	return TRANSACTION_TYPE_MAP.get(key, "CustomerPayBillOnline")
+	# Empty means Pay Bill, the first option of the settings field, as before 0.2.1.
+	key = cstr(transaction_type).strip().casefold() or "pay bill"
+	if key not in TRANSACTION_TYPE_MAP:
+		frappe.throw(_("Select Pay Bill or Buy Goods."))
+	return TRANSACTION_TYPE_MAP[key]
 
 
 def get_daraja_timestamp() -> str:
@@ -276,12 +427,6 @@ def format_account_reference(reference: str | None) -> str:
 
 def format_transaction_desc(description: str) -> str:
 	return (description or "Order Payment")[:TRANSACTION_DESC_LIMIT]
-
-
-def map_result_code(result_code: int | str | None) -> str:
-	if result_code is None or str(result_code).strip() == "":
-		return "Pending"
-	return MPESA_RESULT_STATUS_MAP.get(str(result_code).strip(), "Not Paid")
 
 
 def sign_callback_token(secret: str, reference: str) -> str:

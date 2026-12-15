@@ -2,7 +2,7 @@ import pytest
 from pydantic import ValidationError
 
 from bwh_payments_core.contract import PaymentGatewayBase
-from bwh_payments_core.models import CheckoutSession, RefundResult, WebhookEvent
+from bwh_payments_core.models import CheckoutSession, PaymentResult, RefundResult, WebhookEvent
 
 
 class MinimalGateway(PaymentGatewayBase):
@@ -37,6 +37,21 @@ def test_a_gateway_that_skips_the_optional_methods_reports_it_cannot_answer():
 	assert gateway.get_transaction_ref("cs_1") is None
 	assert gateway.credential_fields == ()
 	assert gateway.get_gateway_name() == "MinimalGateway"
+	assert gateway.collects_phone is False
+	assert gateway.receipt_label is None
+	assert gateway.verify_late_payment is False
+
+
+def test_a_gateway_with_only_a_status_gets_a_payment_result_without_a_reason():
+	result = MinimalGateway().get_payment_result("cs_1")
+
+	assert result == PaymentResult(status="Pending")
+	assert (result.reason_code, result.gateway_code, result.gateway_message, result.transaction_ref) == (
+		None,
+		None,
+		None,
+		None,
+	)
 
 
 def test_a_webhook_event_needs_a_session_or_a_refund():
