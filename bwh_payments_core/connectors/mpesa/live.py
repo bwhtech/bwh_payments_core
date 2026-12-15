@@ -3,6 +3,7 @@ from typing import NoReturn
 import frappe
 from frappe import _
 from frappe.integrations.utils import create_request_log, make_get_request, make_post_request
+from frappe.utils import get_request_session
 
 from bwh_payments_core.connectors import GatewayUnavailableError
 from bwh_payments_core.connectors.mpesa.base import (
@@ -21,6 +22,7 @@ STK_QUERY_ENDPOINT = "/mpesa/stkpushquery/v1/query"
 
 # Daraja answers HTTP 500 with this code while the shopper has not yet responded to the STK prompt.
 STK_PROCESSING_ERROR_CODE = "500.001.1001"
+MPESA_REQUEST_TIMEOUT = 15
 
 
 class LiveMpesaClient(BaseMpesaClient):
@@ -76,7 +78,7 @@ class LiveMpesaClient(BaseMpesaClient):
 
 		url = f"{self.base_url}{OAUTH_ENDPOINT}"
 		try:
-			response = make_get_request(url, auth=self.auth)
+			response = make_get_request(url, auth=self.auth, timeout=MPESA_REQUEST_TIMEOUT)
 		except Exception as exception:
 			throw_request_error(url, exception)
 
@@ -93,15 +95,35 @@ class LiveMpesaClient(BaseMpesaClient):
 			"Authorization": f"Bearer {self.get_access_token()}",
 			"Content-Type": "application/json",
 		}
+		if suppress_processing:
+			# Inspect HTTP 500 500.001.1001 before raise_for_status so normal pending polls do not spam Error Log.
+			return self.post_query(url, payload, headers)
+
 		try:
-			response = make_post_request(url, json=payload, headers=headers)
+			response = make_post_request(url, json=payload, headers=headers, timeout=MPESA_REQUEST_TIMEOUT)
 		except Exception as exception:
-			if suppress_processing and (body := read_error_body(exception)):
-				if body.get("errorCode") == STK_PROCESSING_ERROR_CODE:
-					raise PendingTransactionError(body.get("errorMessage"))
 			throw_request_error(url, exception)
 
-		return read_response(url, response, suppress_processing=suppress_processing)
+		return read_response(url, response)
+
+	def post_query(self, url: str, payload: dict, headers: dict) -> dict:
+		try:
+			http_response = get_request_session().post(
+				url, json=payload, headers=headers, timeout=MPESA_REQUEST_TIMEOUT
+			)
+		except Exception as exception:
+			throw_request_error(url, exception)
+
+		body = parse_http_json(http_response)
+		if isinstance(body, dict) and body.get("errorCode") == STK_PROCESSING_ERROR_CODE:
+			raise PendingTransactionError(body.get("errorMessage"))
+
+		try:
+			http_response.raise_for_status()
+		except Exception as exception:
+			throw_request_error(url, exception)
+
+		return read_response(url, body, suppress_processing=True)
 
 
 class PendingTransactionError(Exception):
@@ -166,8 +188,10 @@ def summarise_mpesa_response(response: dict) -> dict:
 
 def read_error_body(exception: Exception) -> dict | None:
 	response = getattr(exception, "response", None)
-	if response is None:
-		return None
+	return parse_http_json(response) if response is not None else None
+
+
+def parse_http_json(response) -> dict | None:
 	try:
 		body = response.json()
 	except ValueError:

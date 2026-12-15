@@ -6,7 +6,7 @@ import datetime
 import hashlib
 import hmac
 import re
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_CEILING, Decimal
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import frappe
@@ -152,7 +152,10 @@ class MpesaGateway(PaymentGatewayBase):
 		except ValueError:
 			frappe.throw(_("M-Pesa callback carried an unreadable body"))
 
-		stk_callback = ((body or {}).get("Body") or {}).get("stkCallback")
+		if not isinstance(body, dict):
+			return None
+		envelope = body.get("Body")
+		stk_callback = envelope.get("stkCallback") if isinstance(envelope, dict) else None
 		if not isinstance(stk_callback, dict):
 			return None
 
@@ -161,14 +164,16 @@ class MpesaGateway(PaymentGatewayBase):
 			frappe.throw(_("M-Pesa callback carried no CheckoutRequestID"))
 
 		result_code = stk_callback.get("ResultCode")
-		if result_code is None:
+		if isinstance(result_code, bool) or not isinstance(result_code, (int, str)):
 			frappe.throw(_("M-Pesa callback carried no ResultCode"))
 
 		status = map_result_code(result_code)
 		receipt = get_callback_item(stk_callback, "MpesaReceiptNumber") if status == "Paid" else None
+		# Daraja callbacks are unsigned, so sync_status verifies settlement directly with Safaricom.
 		return WebhookEvent(
 			session_id=checkout_request_id.strip(),
 			status=status,
+			sync_status=True,
 			event_id=get_webhook_event_id(checkout_request_id.strip(), result_code),
 			transaction_ref=str(receipt) if receipt else None,
 			reference=reference,
@@ -198,13 +203,14 @@ class MpesaGateway(PaymentGatewayBase):
 		webhook_secret = self.get_password("webhook_secret", raise_exception=False)
 		if not webhook_secret:
 			return self.callback_url
+		# Never emit the raw master webhook_secret in a URL; every callback URL signs a specific reference.
+		if not reference:
+			frappe.throw(_("M-Pesa requires a payment reference to sign the callback URL"))
 
-		params = []
-		if reference:
-			params.append(("reference", reference))
-			params.append(("token", sign_callback_token(webhook_secret, reference)))
-		else:
-			params.append(("token", webhook_secret))
+		params = [
+			("reference", reference),
+			("token", sign_callback_token(webhook_secret, reference)),
+		]
 		return append_query_params(self.callback_url, params)
 
 	def build_success_url(self, reference: str | None) -> str:
@@ -223,7 +229,11 @@ def validate_mpesa_currency(currency: str):
 
 
 def format_mpesa_phone(phone: str | None) -> str:
-	digits = re.sub(r"\D", "", str(phone or "")[:PHONE_INPUT_LIMIT])
+	raw = str(phone or "").strip()
+	if len(raw) > PHONE_INPUT_LIMIT:
+		frappe.throw(_("Enter a valid Kenyan mobile number (e.g. 0712 345 678) to pay with M-Pesa."))
+
+	digits = re.sub(r"\D", "", raw)
 	if digits.startswith("2540") and len(digits) == 13:
 		digits = "254" + digits[4:]
 	elif digits.startswith("0") and len(digits) == 10:
@@ -237,10 +247,10 @@ def format_mpesa_phone(phone: str | None) -> str:
 
 
 def format_mpesa_amount(amount: float) -> int:
-	whole_amount = int(Decimal(str(flt(amount, 2))).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
-	if whole_amount < 1:
+	value = Decimal(str(flt(amount, 2)))
+	if value < 1:
 		frappe.throw(_("M-Pesa requires an amount of at least 1 KES."))
-	return whole_amount
+	return int(value.quantize(Decimal("1"), rounding=ROUND_CEILING))
 
 
 def get_daraja_transaction_type(transaction_type: str | None) -> str:
@@ -278,29 +288,33 @@ def sign_callback_token(secret: str, reference: str) -> str:
 	return hmac.new(secret.encode("utf-8"), reference.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
-def validate_callback_token(webhook_secret: str, headers: dict) -> str | None:
-	token = get_callback_param("token", headers, MPESA_TOKEN_HEADER)
+def validate_callback_token(webhook_secret: str, headers: dict) -> str:
+	token, reference = get_callback_credentials(headers)
 	if not token:
 		frappe.throw(_("Missing M-Pesa callback token"))
+	if not reference:
+		frappe.throw(_("Missing M-Pesa callback reference"))
 
-	reference = get_callback_param("reference", headers, MPESA_REFERENCE_HEADER)
-	expected = sign_callback_token(webhook_secret, reference) if reference else webhook_secret
-	# compare_digest raises TypeError on a non-ASCII str.
-	if not token.isascii() or not hmac.compare_digest(expected, token):
+	expected = sign_callback_token(webhook_secret, reference)
+	if not hmac.compare_digest(expected.encode("utf-8"), token.encode("utf-8")):
 		frappe.throw(_("M-Pesa callback token does not match"))
 	return reference
 
 
-def get_callback_param(param: str, headers: dict, header_name: str) -> str | None:
+def get_callback_credentials(headers: dict) -> tuple[str | None, str | None]:
+	"""Read token and reference from the same transport (query args or headers) to prevent mixing."""
 	request = getattr(frappe.local, "request", None)
 	args = getattr(request, "args", None) if request is not None else None
-	if args and (value := args.get(param)):
-		return value
-	return headers.get(header_name)
+	if args and (args.get("token") or args.get("reference")):
+		return args.get("token"), args.get("reference")
+	return headers.get(MPESA_TOKEN_HEADER), headers.get(MPESA_REFERENCE_HEADER)
 
 
 def get_callback_item(stk_callback: dict, name: str):
-	items = ((stk_callback.get("CallbackMetadata") or {}).get("Item")) or []
+	metadata = stk_callback.get("CallbackMetadata")
+	items = metadata.get("Item") if isinstance(metadata, dict) else None
+	if not isinstance(items, list):
+		return None
 	for item in items:
 		if isinstance(item, dict) and item.get("Name") == name:
 			return item.get("Value")

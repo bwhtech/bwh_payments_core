@@ -130,6 +130,9 @@ class GatewayPaymentRequestMixin:
 			return
 
 		self.status = status
+		webhook_ref = self.flags.pop("webhook_transaction_ref", None)
+		if status == "Paid" and webhook_ref and not self.gateway_transaction_ref:
+			self.gateway_transaction_ref = webhook_ref
 		self.save(ignore_permissions=True)
 
 	def release_if_unpaid(self) -> bool:

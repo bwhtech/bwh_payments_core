@@ -49,3 +49,16 @@ def test_the_webhook_job_is_queued_as_a_function_the_job_runner_can_call():
 def test_the_fake_job_runner_refuses_a_dotted_path_outside_an_installed_app():
 	with pytest.raises(frappe.AppNotInstalledError):
 		frappe.enqueue("bwh_payments_core.engine.webhook.process_webhook")
+
+
+def test_only_queued_webhooks_claim_request_id_for_deduplication():
+	from bwh_payments_core.models import WebhookEvent
+
+	frappe.integrations.utils.request_logs.clear()
+	event = WebhookEvent(session_id="ws_1", status="Paid", event_id="evt_1")
+
+	webhook.log_webhook("M-Pesa", status="Failed", event=event)
+	webhook.log_webhook("M-Pesa", status="Queued", event=event, reference_docname="GPR-1")
+
+	assert frappe.integrations.utils.request_logs[0]["request_id"] is None
+	assert frappe.integrations.utils.request_logs[1]["request_id"] == "evt_1"

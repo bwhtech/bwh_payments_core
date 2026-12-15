@@ -12,3 +12,7 @@ def validate_email_address(email, throw=False):
 
 def get_url(uri=None):
 	return f"https://shop.test{uri or ''}"
+
+
+def get_request_session():
+	raise AssertionError("Tests never call a live gateway")

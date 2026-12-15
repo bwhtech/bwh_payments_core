@@ -37,6 +37,10 @@ class FakeHttpResponse:
 			raise ValueError("not json")
 		return self._body
 
+	def raise_for_status(self):
+		if self.status_code >= 400:
+			raise FakeHttpError(self)
+
 
 class FakeHttpError(Exception):
 	def __init__(self, response: FakeHttpResponse | None = None):
@@ -147,16 +151,25 @@ class TestMpesaGateway(unittest.TestCase):
 				self.assertEqual(format_mpesa_phone(raw), expected)
 
 	def test_invalid_or_missing_phone_is_rejected_before_calling_daraja(self):
-		for bad in (None, "", "12345", "+919876543210", "0201234567"):
+		for bad in (None, "", "12345", "+919876543210", "0201234567", "          071234567899"):
 			with self.subTest(phone=bad):
 				with self.assertRaises(frappe.ValidationError):
 					self.settings.create_session(100, "KES", reference="GPR-4", customer={"phone": bad})
 
 		self.assertEqual(StubMpesaClient.created_requests, [])
 
-	def test_amounts_under_one_kes_are_rejected(self):
+	def test_amounts_under_one_kes_are_rejected_and_fractional_kes_rounds_up(self):
 		with self.assertRaises(frappe.ValidationError):
 			self.settings.create_session(0.4, "KES", reference="GPR-5", customer={"phone": "0712345678"})
+
+		self.assertEqual(StubMpesaClient.created_requests, [])
+
+		self.settings.create_session(100.01, "KES", reference="GPR-5B", customer={"phone": "0712345678"})
+		self.assertEqual(StubMpesaClient.created_requests[-1]["Amount"], 101)
+
+	def test_signed_callback_requires_a_reference_and_never_emits_raw_webhook_secret(self):
+		with self.assertRaises(frappe.ValidationError):
+			self.settings.create_session(100, "KES", reference=None, customer={"phone": "0712345678"})
 
 		self.assertEqual(StubMpesaClient.created_requests, [])
 
@@ -215,7 +228,7 @@ class TestMpesaGateway(unittest.TestCase):
 
 		return self.settings.handle_webhook(payload, headers)
 
-	def test_signed_stk_callback_extracts_paid_status_and_receipt(self):
+	def test_signed_stk_callback_extracts_paid_status_receipt_and_requests_status_sync(self):
 		payload = build_stk_callback("ws_CO_123", result_code=0, amount=500, receipt_number="LGR7OWQX0R")
 		token = sign_callback_token(WEBHOOK_SECRET, "GPR-1")
 
@@ -223,33 +236,41 @@ class TestMpesaGateway(unittest.TestCase):
 
 		self.assertEqual(event.session_id, "ws_CO_123")
 		self.assertEqual(event.status, "Paid")
+		self.assertTrue(event.sync_status)
 		self.assertEqual(event.transaction_ref, "LGR7OWQX0R")
 		self.assertEqual(event.reference, "GPR-1")
 		self.assertTrue(event.event_id)
 
-	def test_static_token_header_callback_is_accepted_when_no_reference_is_given(self):
+	def test_signed_header_callback_is_accepted_with_matching_reference(self):
 		payload = build_stk_callback("ws_CO_456", result_code=1032, result_desc="Cancelled by user")
+		token = sign_callback_token(WEBHOOK_SECRET, "GPR-2")
 
-		event = self.deliver_callback(payload, token=WEBHOOK_SECRET, via_query=False)
+		event = self.deliver_callback(payload, token=token, reference="GPR-2", via_query=False)
 
 		self.assertEqual(event.session_id, "ws_CO_456")
 		self.assertEqual(event.status, "Cancelled")
+		self.assertTrue(event.sync_status)
+		self.assertEqual(event.reference, "GPR-2")
 		self.assertIsNone(event.transaction_ref)
 
 	def test_callback_maps_timeout_and_failure_codes(self):
+		token = sign_callback_token(WEBHOOK_SECRET, "GPR-3")
 		for code, expected in [(1037, "Expired"), (1025, "Expired"), (1, "Not Paid"), (2001, "Not Paid")]:
 			with self.subTest(code=code):
 				payload = build_stk_callback("ws_CO_789", result_code=code)
-				event = self.deliver_callback(payload, token=WEBHOOK_SECRET)
+				event = self.deliver_callback(payload, token=token, reference="GPR-3")
 				self.assertEqual(event.status, expected)
 
-	def test_callback_rejects_missing_wrong_or_non_ascii_token(self):
+	def test_callback_rejects_missing_wrong_raw_secret_or_non_ascii_token(self):
 		payload = build_stk_callback("ws_CO_123", result_code=0)
 
 		for token, reference in [
 			(None, "GPR-1"),
 			("wrong-token", "GPR-1"),
 			("héllo", "GPR-1"),
+			# Raw webhook_secret must never be accepted without a signed reference.
+			(WEBHOOK_SECRET, None),
+			(WEBHOOK_SECRET, "GPR-1"),
 			# A token signed for GPR-1 must not pass without its matching reference.
 			(sign_callback_token(WEBHOOK_SECRET, "GPR-1"), None),
 			(sign_callback_token(WEBHOOK_SECRET, "GPR-1"), "GPR-2"),
@@ -258,17 +279,30 @@ class TestMpesaGateway(unittest.TestCase):
 				with self.assertRaises(frappe.ValidationError):
 					self.deliver_callback(payload, token=token, reference=reference)
 
+	def test_callback_handles_non_ascii_secret_and_malformed_json_shapes_safely(self):
+		self.settings.update({"webhook_secret": "sëcrët_key"})
+		token = sign_callback_token("sëcrët_key", "GPR-9")
+
+		self.assertIsNone(self.deliver_callback(b"[1, 2, 3]", token=token, reference="GPR-9"))
+		self.assertIsNone(self.deliver_callback(b'{"Body": "not-a-dict"}', token=token, reference="GPR-9"))
+		bad_code = json.dumps(
+			{"Body": {"stkCallback": {"CheckoutRequestID": "ws_CO_1", "ResultCode": True}}}
+		).encode()
+		with self.assertRaises(frappe.ValidationError):
+			self.deliver_callback(bad_code, token=token, reference="GPR-9")
+
 	def test_callback_is_rejected_when_webhook_secret_is_not_configured(self):
 		self.settings.update({"webhook_secret": None})
 		payload = build_stk_callback("ws_CO_123", result_code=0)
 
 		with self.assertRaises(frappe.ValidationError):
-			self.deliver_callback(payload, token=WEBHOOK_SECRET)
+			self.deliver_callback(payload, token=WEBHOOK_SECRET, reference="GPR-1")
 
 	def test_non_stk_callback_body_is_ignored(self):
 		payload = json.dumps({"Result": {"ResultCode": 0}}).encode()
+		token = sign_callback_token(WEBHOOK_SECRET, "GPR-1")
 
-		self.assertIsNone(self.deliver_callback(payload, token=WEBHOOK_SECRET))
+		self.assertIsNone(self.deliver_callback(payload, token=token, reference="GPR-1"))
 
 	def test_refund_payment_explains_manual_reversal(self):
 		with self.assertRaises(frappe.ValidationError) as raised:
@@ -283,16 +317,15 @@ class TestLiveMpesaClient(unittest.TestCase):
 
 	def test_live_client_authenticates_and_maps_processing_500_to_pending(self):
 		client = LiveMpesaClient("key", "secret", test_mode=True)
-		processing_error = FakeHttpError(
-			FakeHttpResponse(
-				500,
-				{
-					"requestId": "req-1",
-					"errorCode": "500.001.1001",
-					"errorMessage": "The transaction is being processed",
-				},
-			)
+		processing_response = FakeHttpResponse(
+			500,
+			{
+				"requestId": "req-1",
+				"errorCode": "500.001.1001",
+				"errorMessage": "The transaction is being processed",
+			},
 		)
+		fake_session = SimpleNamespace(post=lambda *args, **kwargs: processing_response)
 
 		with (
 			patch(
@@ -300,8 +333,8 @@ class TestLiveMpesaClient(unittest.TestCase):
 				return_value={"access_token": "tok_123"},
 			) as get_mock,
 			patch(
-				"bwh_payments_core.connectors.mpesa.live.make_post_request",
-				side_effect=processing_error,
+				"bwh_payments_core.connectors.mpesa.live.get_request_session",
+				return_value=fake_session,
 			),
 		):
 			result = client.query_stk_push({"CheckoutRequestID": "ws_CO_pending"})
@@ -309,6 +342,7 @@ class TestLiveMpesaClient(unittest.TestCase):
 		self.assertEqual(result.checkout_request_id, "ws_CO_pending")
 		self.assertIsNone(result.result_code)
 		self.assertIn("sandbox.safaricom.co.ke", get_mock.call_args.args[0])
+		self.assertEqual(get_mock.call_args.kwargs["timeout"], 15)
 
 	def test_live_client_raises_gateway_unavailable_on_server_outage(self):
 		client = LiveMpesaClient("key", "secret", test_mode=False)
@@ -319,12 +353,15 @@ class TestLiveMpesaClient(unittest.TestCase):
 				"bwh_payments_core.connectors.mpesa.live.make_get_request",
 				return_value={"access_token": "tok_live"},
 			) as get_mock,
-			patch("bwh_payments_core.connectors.mpesa.live.make_post_request", side_effect=outage),
+			patch(
+				"bwh_payments_core.connectors.mpesa.live.make_post_request", side_effect=outage
+			) as post_mock,
 			self.assertRaises(GatewayUnavailableError),
 		):
 			client.stk_push({"Amount": 100})
 
 		self.assertIn("api.safaricom.co.ke", get_mock.call_args.args[0])
+		self.assertEqual(post_mock.call_args.kwargs["timeout"], 15)
 		# Secrets must never reach Integration Request logs.
 		self.assertNotIn("tok_live", json.dumps(frappe.integrations.utils.request_logs))
 		self.assertNotIn("secret", json.dumps(frappe.integrations.utils.request_logs))
