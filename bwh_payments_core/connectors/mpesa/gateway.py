@@ -13,7 +13,6 @@ import frappe
 from frappe import _
 from frappe.utils.data import cstr, flt
 
-from bwh_payments_core.connectors import GatewayUnavailableError
 from bwh_payments_core.connectors.mpesa.base import BaseMpesaClient, MpesaCredentialsError
 from bwh_payments_core.connectors.mpesa.live import LiveMpesaClient
 from bwh_payments_core.connectors.mpesa.results import (
@@ -110,7 +109,7 @@ class MpesaGateway(PaymentGatewayBase):
 	def has_access_in_other_environment(self) -> bool:
 		try:
 			self.get_client(test_mode=not self.test_mode).get_access_token(refresh=True)
-		except MpesaCredentialsError, GatewayUnavailableError:
+		except frappe.ValidationError:
 			frappe.clear_last_message()
 			return False
 		return True
@@ -401,7 +400,8 @@ def format_mpesa_amount(amount: float) -> int:
 
 
 def get_daraja_transaction_type(transaction_type: str | None) -> str:
-	key = cstr(transaction_type).strip().casefold()
+	# Empty means Pay Bill, the first option of the settings field, as before 0.2.1.
+	key = cstr(transaction_type).strip().casefold() or "pay bill"
 	if key not in TRANSACTION_TYPE_MAP:
 		frappe.throw(_("Select Pay Bill or Buy Goods."))
 	return TRANSACTION_TYPE_MAP[key]

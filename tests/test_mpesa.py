@@ -511,6 +511,7 @@ def test_an_unknown_code_stays_pending_from_a_query_and_fails_from_a_callback():
 	assert (from_callback.status, from_callback.reason_code) == ("Not Paid", "unknown_result")
 	assert len(frappe.error_logs) == 1
 	assert "9999" in frappe.error_logs[0]["title"]
+	assert frappe.error_logs[0]["defer_insert"] is True
 	assert frappe.cache.expiry["bwh_payments:mpesa_unknown_code:9999"] == 86400
 
 
@@ -567,9 +568,14 @@ def test_mpesa_asks_for_a_phone_names_its_receipt_and_verifies_late_payments():
 
 def test_an_unknown_transaction_type_is_refused():
 	assert get_daraja_transaction_type(" Buy Goods ") == "CustomerBuyGoodsOnline"
-	for value in (None, "", "Send Money"):
+	for value in ("Send Money", "CustomerSendMoney"):
 		with pytest.raises(frappe.ValidationError, match="Select Pay Bill or Buy Goods"):
 			get_daraja_transaction_type(value)
+
+
+def test_an_empty_transaction_type_stays_pay_bill():
+	for value in (None, "", " "):
+		assert get_daraja_transaction_type(value) == "CustomerPayBillOnline"
 
 
 class MpesaSettingsTestCase(unittest.TestCase):
@@ -744,6 +750,21 @@ class TestMpesaConnection(MpesaSettingsTestCase):
 		self.assertEqual(get_mock.call_count, 2)
 		post_mock.assert_not_called()
 		self.assertNotIn("zz_consumer_secret", dump_logs())
+
+	def test_another_error_in_the_other_environment_keeps_the_first_error(self):
+		other_error = http_error(404, {"errorCode": "404.001.04", "errorMessage": "Invalid Authentication"})
+		get_patch, post_patch, session_patch = patch_live(get=[http_error(401), other_error])
+		with (
+			patch.object(frappe, "in_test", False),
+			get_patch,
+			post_patch,
+			session_patch,
+			self.assertRaises(MpesaCredentialsError) as raised,
+		):
+			self.settings.test_connection()
+
+		self.assertIn("for the Daraja sandbox", str(raised.exception))
+		self.assertEqual(frappe.message_log, [str(raised.exception)])
 
 	def test_a_successful_check_caches_the_new_token(self):
 		client = self.settings.get_client()

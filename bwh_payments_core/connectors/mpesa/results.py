@@ -84,4 +84,6 @@ def log_result_code_once(code: str, message: str | None):
 	frappe.log_error(
 		title=_("M-Pesa returned result code {0}").format(code),
 		message=f"ResultCode: {code}\nResultDesc: {message or ''}",
+		# Deferred: a webhook retry rolls back its savepoint, but the cache key above stays set.
+		defer_insert=True,
 	)

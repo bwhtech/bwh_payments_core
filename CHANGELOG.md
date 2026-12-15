@@ -11,7 +11,7 @@
 - Add `normalize_mpesa_phone`, `format_mpesa_phone_for_display` and `mask_mpesa_phone`. Phone errors use new text.
 - Add `MpesaCredentialsError`. HTTP 400, 401 and 403 from Daraja OAuth raise it, with the Safaricom environment in the message. Consumer keys are stripped.
 - Add `MpesaGateway.test_connection()`, `get_credential_problem()` and `validate_mpesa_settings()`.
-- Buy Goods without a Till Number now throws. It no longer sends the shortcode as the till. An unknown transaction type throws.
+- Buy Goods without a Till Number now throws. It no longer sends the shortcode as the till. An unknown transaction type throws. An empty one still means Pay Bill.
 - Classify STK Push rejections: "Merchant does not exist" and "Wrong credentials" raise `MpesaMerchantSetupError`, and "Unable to lock subscriber" raises `MpesaSubscriberBusyError`.
 - Cache the OAuth token per environment and key pair. When Daraja refuses a cached token (404.001.03), request a new one and send the call again once.
 - Integration Request logs no longer commit in the middle of a request. Failed logs use `deferred_insert`, so they stay after a rollback. Logs record the operation, the environment, the HTTP status and the Daraja error code. A pending status query writes no log.
