@@ -5,11 +5,12 @@ from frappe.utils.data import cstr, flt
 from bwh_payments_core.currency import get_minor_unit_exponent
 from bwh_payments_core.engine import DEFAULT_DOCTYPES, Doctypes
 from bwh_payments_core.engine.checkout import get_return_url
-from bwh_payments_core.models import CheckoutSession, RefundResult
+from bwh_payments_core.models import CheckoutSession, PaymentResult, RefundResult
 from bwh_payments_core.utils import is_local_path
 
 REFUNDABLE_STATUSES = ("Paid", "Partially Refunded")
 WEBHOOK_WRITABLE_STATUSES = ("Paid", "Not Paid", "Cancelled", "Expired")
+CLOSED_STATUSES = ("Not Paid", "Cancelled", "Expired")
 
 
 class GatewayPaymentRequestMixin:
@@ -116,24 +117,73 @@ class GatewayPaymentRequestMixin:
 		}
 
 	def sync_status(self):
+		webhook_ref = self.flags.pop("webhook_transaction_ref", None)
 		# Asking the gateway may capture, so a request that is no longer Pending never asks.
-		status = None
-		if self.status == "Pending":
-			status = self.get_gateway_settings().get_payment_status(self.order_ref)
+		result = self.get_payment_result() if self.status == "Pending" else None
 
 		# Locked after the slow gateway call, or a webhook committed meanwhile raises TimestampMismatchError.
 		self.lock_row()
 
+		status_changed = self.apply_synced_status(result)
+		# A poll can settle the payment before the callback brings the receipt.
+		receipt_added = self.set_transaction_ref(webhook_ref)
+		if status_changed or receipt_added:
+			self.save(ignore_permissions=True)
+
+	def get_payment_result(self) -> PaymentResult:
+		return PaymentResult.model_validate(self.get_gateway_settings().get_payment_result(self.order_ref))
+
+	def apply_synced_status(self, result: PaymentResult | None) -> bool:
 		if flt(self.refund_amount) > 0:
-			status = self.resolve_refund_status()
-		elif self.status != "Pending" or status not in WEBHOOK_WRITABLE_STATUSES:
+			self.status = self.resolve_refund_status()
+			return True
+		if self.status != "Pending" or not result or result.status not in WEBHOOK_WRITABLE_STATUSES:
+			return False
+
+		self.status = result.status
+		self.set_status_details(result)
+		return True
+
+	def set_transaction_ref(self, transaction_ref: str | None) -> bool:
+		"""Keep the first receipt of a paid request; a later one never replaces it."""
+		if not transaction_ref or self.gateway_transaction_ref or self.status != "Paid":
+			return False
+		self.gateway_transaction_ref = transaction_ref
+		return True
+
+	def set_status_details(self, result: PaymentResult | None):
+		"""Store why the payment did not complete, on hosts whose doctype has the fields."""
+		if not result:
+			return
+		is_paid = self.status == "Paid"
+		if self.meta.has_field("status_reason_code"):
+			self.status_reason_code = None if is_paid else result.reason_code
+		if self.meta.has_field("status_reason"):
+			self.status_reason = None if is_paid else result.gateway_message
+
+	def record_late_payment(self, transaction_ref: str | None = None):
+		"""Record a payment that arrived after the request closed. The status never changes."""
+		settings = self.get_gateway_settings()
+		if not settings.verify_late_payment or self.gateway_transaction_ref:
+			return
+		result = self.get_payment_result()
+		if result.status != "Paid":
 			return
 
-		self.status = status
-		webhook_ref = self.flags.pop("webhook_transaction_ref", None)
-		if status == "Paid" and webhook_ref and not self.gateway_transaction_ref:
-			self.gateway_transaction_ref = webhook_ref
-		self.save(ignore_permissions=True)
+		self.lock_row()
+		if self.gateway_transaction_ref:
+			return
+		receipt = transaction_ref or result.transaction_ref
+		if receipt:
+			self.gateway_transaction_ref = receipt
+			self.save(ignore_permissions=True)
+
+		frappe.log_error(
+			title=_("{0} payment received for a closed request {1}").format(self.gateway, self.name),
+			message=f"Receipt: {receipt or 'not sent'}",
+		)
+		frappe.get_doc(self.ref_doctype, self.ref_docname).run_method("on_late_payment", self)
+		self.flags.late_payment = True
 
 	def release_if_unpaid(self) -> bool:
 		self.sync_status()
@@ -316,13 +366,20 @@ class GatewayPaymentRequestMixin:
 		return [entry for entry in (self.refund_payment_entries or "").split(",") if entry]
 
 	def apply_webhook_status(
-		self, status: str, event_id: str | None = None, transaction_ref: str | None = None
+		self,
+		status: str,
+		event_id: str | None = None,
+		transaction_ref: str | None = None,
+		*,
+		details: PaymentResult | None = None,
 	) -> bool:
 		self.lock_row()
 
 		if event_id and self.last_webhook_event_id == event_id:
 			return False
 		if self.status != "Pending":
+			if status == "Paid" and self.set_transaction_ref(transaction_ref):
+				self.save(ignore_permissions=True)
 			return False
 		if status not in WEBHOOK_WRITABLE_STATUSES:
 			return False
@@ -331,6 +388,7 @@ class GatewayPaymentRequestMixin:
 		self.last_webhook_event_id = event_id
 		if transaction_ref and not self.gateway_transaction_ref:
 			self.gateway_transaction_ref = transaction_ref
+		self.set_status_details(details)
 		self.save(ignore_permissions=True)
 		return True
 

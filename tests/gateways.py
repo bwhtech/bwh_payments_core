@@ -13,6 +13,9 @@ class FakeSingle:
 	def get_password(self, fieldname: str, raise_exception: bool = True):
 		return getattr(self, fieldname)
 
+	def is_dummy_password(self, password: str) -> bool:
+		return "".join(set(password)) == "*"
+
 
 def make_gateway(gateway_class, **fields):
 	settings_class = type(f"{gateway_class.__name__}Settings", (FakeSingle, gateway_class), {})

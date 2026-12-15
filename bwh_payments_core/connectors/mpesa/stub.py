@@ -8,27 +8,39 @@ from bwh_payments_core.connectors.mpesa.base import (
 	BaseMpesaClient,
 	MpesaStkPushResponse,
 	MpesaStkQueryResponse,
+	throw_known_push_error,
 )
 
 
 class StubMpesaClient(BaseMpesaClient):
-	"""In-memory Daraja STK Push for tests. Call reset() in setUp."""
+	"""In-memory Daraja STK Push for tests. Call reset() in setUp.
+
+	`accepted_credentials` holds (consumer_key, consumer_secret, test_mode) tuples; None accepts any keys.
+	"""
 
 	requests: ClassVar[dict[str, MpesaStkQueryResponse]] = {}
 	created_requests: ClassVar[list[dict]] = []
 	queried_requests: ClassVar[list[dict]] = []
+	token_requests: ClassVar[list[str]] = []
 	next_push_error: ClassVar[str | None] = None
+	accepted_credentials: ClassVar[set[tuple[str, str, bool]] | None] = None
 
 	@classmethod
 	def reset(cls):
 		cls.requests = {}
 		cls.created_requests = []
 		cls.queried_requests = []
+		cls.token_requests = []
 		cls.next_push_error = None
+		cls.accepted_credentials = None
 
 	@classmethod
 	def reject_next_push(cls, reason: str):
 		cls.next_push_error = reason
+
+	@classmethod
+	def processing(cls, checkout_id: str):
+		cls.set_result(checkout_id, "4999", "The transaction is still under processing")
 
 	@classmethod
 	def add_request(cls, result_code: str | None = None, result_desc: str | None = None) -> str:
@@ -64,11 +76,20 @@ class StubMpesaClient(BaseMpesaClient):
 	def fail(cls, checkout_id: str, result_code: str = "1", result_desc: str = "The balance is insufficient"):
 		cls.set_result(checkout_id, result_code, result_desc)
 
+	def get_access_token(self, refresh: bool = False) -> str:
+		self.token_requests.append(self.environment)
+		credentials = (self.consumer_key, self.consumer_secret, self.test_mode)
+		if self.accepted_credentials is not None and credentials not in self.accepted_credentials:
+			self.throw_credentials_error()
+		return f"stub_token_{frappe.generate_hash(length=8)}"
+
 	def stk_push(self, payload: dict) -> MpesaStkPushResponse:
+		self.get_access_token()
 		self.created_requests.append(payload)
 		if self.next_push_error:
 			reason = self.next_push_error
 			StubMpesaClient.next_push_error = None
+			throw_known_push_error(reason)
 			frappe.throw(_("M-Pesa rejected the request: {0}").format(reason))
 
 		checkout_id = self.add_request()

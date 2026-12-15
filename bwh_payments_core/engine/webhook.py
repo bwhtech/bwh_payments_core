@@ -4,7 +4,8 @@ from frappe.integrations.utils import create_request_log
 
 from bwh_payments_core.connectors import GatewayUnavailableError
 from bwh_payments_core.engine import DEFAULT_DOCTYPES, Doctypes
-from bwh_payments_core.models import WebhookEvent
+from bwh_payments_core.engine.payment_request import CLOSED_STATUSES
+from bwh_payments_core.models import PaymentResult, WebhookEvent
 from bwh_payments_core.utils import run_as_administrator
 
 WEBHOOK_ACCEPTED = {"status": "ok"}
@@ -104,6 +105,8 @@ def enqueue_webhook(integration_request: str):
 		queue="short",
 		integration_request=integration_request,
 		now=frappe.in_test,
+		# Queued only after commit, so the job never reads a log the request has not saved yet.
+		enqueue_after_commit=True,
 	)
 
 
@@ -131,6 +134,10 @@ def process_webhook(integration_request: str):
 		log.handle_failure({"error": repr(error)})
 		return
 
+	if payment_request.flags.late_payment:
+		# Failed, so the log list shows it; the receipt and the Error Log stay.
+		log.handle_failure({"error": "Paid after the request closed"})
+		return
 	log.db_set("status", "Completed")
 
 
@@ -149,12 +156,37 @@ def apply_event_as_administrator(payment_request, event: WebhookEvent):
 	with run_as_administrator():
 		if event.refund_id:
 			apply_refund_event(payment_request, event)
-		elif event.sync_status:
-			if event.transaction_ref:
-				payment_request.flags.webhook_transaction_ref = event.transaction_ref
-			payment_request.sync_status()
 		else:
-			payment_request.apply_webhook_status(event.status, event.event_id, event.transaction_ref)
+			apply_payment_event(payment_request, event)
+
+
+def apply_payment_event(payment_request, event: WebhookEvent):
+	if event.sync_status:
+		if event.transaction_ref:
+			payment_request.flags.webhook_transaction_ref = event.transaction_ref
+		payment_request.sync_status()
+		if event.status == "Paid" and payment_request.status == "Pending":
+			# The gateway's own query does not say paid yet, so the job runs again later.
+			# Each retry applies the receipt again.
+			raise GatewayUnavailableError(
+				_("{0} is still processing this payment").format(payment_request.gateway)
+			)
+	else:
+		payment_request.apply_webhook_status(
+			event.status,
+			event.event_id,
+			event.transaction_ref,
+			details=PaymentResult(
+				status=event.status,
+				reason_code=event.reason_code,
+				gateway_code=event.gateway_code,
+				gateway_message=event.gateway_message,
+				transaction_ref=event.transaction_ref,
+			),
+		)
+
+	if event.status == "Paid" and payment_request.status in CLOSED_STATUSES:
+		payment_request.record_late_payment(event.transaction_ref)
 
 
 def apply_refund_event(payment_request, event: WebhookEvent):

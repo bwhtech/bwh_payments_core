@@ -1,6 +1,6 @@
 from abc import ABC, abstractmethod
 
-from bwh_payments_core.models import CheckoutSession, RefundResult, WebhookEvent
+from bwh_payments_core.models import CheckoutSession, PaymentResult, RefundResult, WebhookEvent
 
 
 class PaymentGatewayBase(ABC):
@@ -19,6 +19,12 @@ class PaymentGatewayBase(ABC):
 	docs_url: str | None = None
 	# The checkout link stays payable after the shopper leaves it, so a caller can send them back to it.
 	reusable_checkout: bool = False
+	# The checkout asks the shopper for a phone number, which the gateway charges.
+	collects_phone: bool = False
+	# What the shopper calls the gateway's transaction id, such as "M-Pesa receipt"; None keeps it hidden.
+	receipt_label: str | None = None
+	# A status query never captures money, so a paid event on a closed request can be checked safely.
+	verify_late_payment: bool = False
 
 	@abstractmethod
 	def create_session(
@@ -34,6 +40,10 @@ class PaymentGatewayBase(ABC):
 	@abstractmethod
 	def get_payment_status(self, session_id: str) -> str:
 		"""Return a Gateway Payment Request `status` value."""
+
+	def get_payment_result(self, session_id: str) -> PaymentResult:
+		"""The status with the gateway's reason when it gives one."""
+		return PaymentResult(status=self.get_payment_status(session_id))
 
 	@abstractmethod
 	def refund_payment(self, session_id: str, amount: float, currency: str | None = None) -> RefundResult: ...
