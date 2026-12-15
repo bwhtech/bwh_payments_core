@@ -230,18 +230,72 @@ def test_a_pending_request_within_the_time_limit_stays_pending():
 	assert payment_request.saves == []
 
 
-def test_a_held_callback_receipt_keeps_the_request_pending_and_is_stored_once_paid():
+def test_a_retried_paid_callback_stores_its_receipt_once_the_gateway_confirms():
 	payment_request = make_overdue_request(901)
 	log = FakeIntegrationRequest(
 		WebhookEvent(session_id="ws_CO_1", status="Paid", sync_status=True, transaction_ref="SLK4H7ABCD")
 	)
 	with pytest.raises(frappe.RetryBackgroundJobError):
 		webhook.process_webhook(log.name)
-
-	payment_request.sync_status()
-	assert payment_request.status == "Pending"
+	assert (payment_request.status, payment_request.gateway_transaction_ref) == ("Pending", None)
 
 	payment_request.settings.result = PaymentResult(status="Paid")
-	payment_request.sync_status()
+	webhook.process_webhook(log.name)
 	assert payment_request.status == "Paid"
 	assert payment_request.gateway_transaction_ref == "SLK4H7ABCD"
+
+
+def test_a_retried_callback_adds_the_receipt_to_a_late_payment_a_poll_recorded():
+	settings = FakeSettings(PaymentResult(status="Paid"), verify_late_payment=True)
+	payment_request = FakePaymentRequest(settings, fields=REASON_FIELDS, status="Expired")
+	order = FakeReferenceDocument()
+	payment_request.record_late_payment()
+
+	payment_request.record_late_payment("SLK4H7ABCD", retry_while_pending=True)
+
+	assert payment_request.gateway_transaction_ref == "SLK4H7ABCD"
+	assert order.calls == ["on_late_payment"]
+
+
+def test_an_overdue_paid_callback_without_a_receipt_keeps_the_request_pending():
+	payment_request = make_overdue_request(901)
+	log = FakeIntegrationRequest(WebhookEvent(session_id="ws_CO_1", status="Paid", sync_status=True))
+
+	with pytest.raises(frappe.RetryBackgroundJobError):
+		webhook.process_webhook(log.name)
+
+	assert payment_request.status == "Pending"
+	assert log.status == "Failed"
+
+
+def test_a_late_paid_callback_retries_while_the_query_still_says_pending():
+	settings = FakeSettings(PaymentResult(status="Pending"), verify_late_payment=True)
+	payment_request = FakePaymentRequest(settings, fields=REASON_FIELDS, status="Expired")
+	order = FakeReferenceDocument()
+	log = FakeIntegrationRequest(
+		WebhookEvent(session_id="ws_CO_1", status="Paid", sync_status=True, transaction_ref="SLK4H7ABCD")
+	)
+
+	with pytest.raises(frappe.RetryBackgroundJobError):
+		webhook.process_webhook(log.name)
+
+	assert log.status == "Failed"
+	assert payment_request.gateway_transaction_ref is None
+	assert order.calls == []
+
+
+def test_a_late_payment_found_by_a_poll_is_recorded_once():
+	settings = FakeSettings(PaymentResult(status="Paid"), verify_late_payment=True)
+	payment_request = FakePaymentRequest(
+		settings, fields=REASON_FIELDS, status="Expired", status_reason_code="unconfirmed"
+	)
+	order = FakeReferenceDocument()
+
+	payment_request.record_late_payment()
+	payment_request.record_late_payment()
+
+	assert payment_request.status == "Expired"
+	assert payment_request.status_reason_code == "paid_late"
+	assert order.calls == ["on_late_payment"]
+	assert len(frappe.error_logs) == 1
+	assert settings.queries == 1

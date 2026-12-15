@@ -2,7 +2,7 @@ import frappe
 from frappe import _
 from frappe.integrations.utils import create_request_log
 
-from bwh_payments_core.connectors import GatewayUnavailableError
+from bwh_payments_core.connectors import GatewayUnavailableError, PaidNotConfirmedError
 from bwh_payments_core.engine import DEFAULT_DOCTYPES, Doctypes
 from bwh_payments_core.engine.payment_request import CLOSED_STATUSES
 from bwh_payments_core.models import PaymentResult, WebhookEvent
@@ -164,12 +164,12 @@ def apply_payment_event(payment_request, event: WebhookEvent):
 	if event.sync_status:
 		if event.transaction_ref:
 			payment_request.flags.webhook_transaction_ref = event.transaction_ref
+		payment_request.flags.paid_callback = event.status == "Paid"
 		payment_request.sync_status()
 		if event.status == "Paid" and payment_request.status == "Pending":
 			# The gateway's own query does not say paid yet, so the job runs again later.
-			# Each retry applies the receipt again, and a later poll that settles it finds the held one.
-			payment_request.hold_receipt(event.transaction_ref)
-			raise GatewayUnavailableError(
+			# Each retry applies the receipt again; once retries run out, the Failed log keeps it.
+			raise PaidNotConfirmedError(
 				_("{0} is still processing this payment").format(payment_request.gateway)
 			)
 	else:
@@ -187,7 +187,7 @@ def apply_payment_event(payment_request, event: WebhookEvent):
 		)
 
 	if event.status == "Paid" and payment_request.status in CLOSED_STATUSES:
-		payment_request.record_late_payment(event.transaction_ref)
+		payment_request.record_late_payment(event.transaction_ref, retry_while_pending=True)
 
 
 def apply_refund_event(payment_request, event: WebhookEvent):

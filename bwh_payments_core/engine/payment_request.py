@@ -2,6 +2,7 @@ import frappe
 from frappe import _
 from frappe.utils.data import cstr, flt, now_datetime, time_diff_in_seconds
 
+from bwh_payments_core.connectors import PaidNotConfirmedError
 from bwh_payments_core.currency import get_minor_unit_exponent
 from bwh_payments_core.engine import DEFAULT_DOCTYPES, Doctypes
 from bwh_payments_core.engine.checkout import get_return_url
@@ -11,7 +12,6 @@ from bwh_payments_core.utils import is_local_path
 REFUNDABLE_STATUSES = ("Paid", "Partially Refunded")
 WEBHOOK_WRITABLE_STATUSES = ("Paid", "Not Paid", "Cancelled", "Expired")
 CLOSED_STATUSES = ("Not Paid", "Cancelled", "Expired")
-HELD_RECEIPT_SECONDS = 86400
 
 
 class GatewayPaymentRequestMixin:
@@ -118,42 +118,30 @@ class GatewayPaymentRequestMixin:
 		}
 
 	def sync_status(self):
-		webhook_ref = self.flags.pop("webhook_transaction_ref", None) or self.get_held_receipt()
+		webhook_ref = self.flags.pop("webhook_transaction_ref", None)
+		paid_callback = self.flags.pop("paid_callback", False)
 		# Asking the gateway may capture, so a request that is no longer Pending never asks.
 		result = self.get_payment_result() if self.status == "Pending" else None
 
 		# Locked after the slow gateway call, or a webhook committed meanwhile raises TimestampMismatchError.
 		self.lock_row()
 
-		status_changed = self.apply_synced_status(self.expire_if_overdue(result, webhook_ref))
+		status_changed = self.apply_synced_status(self.expire_if_overdue(result, paid_callback))
 		# A poll can settle the payment before the callback brings the receipt.
 		receipt_added = self.set_transaction_ref(webhook_ref)
 		if status_changed or receipt_added:
 			self.save(ignore_permissions=True)
 
-	def expire_if_overdue(self, result: PaymentResult | None, receipt: str | None) -> PaymentResult | None:
+	def expire_if_overdue(self, result: PaymentResult | None, paid_callback: bool) -> PaymentResult | None:
 		"""A result still Pending past the gateway's time limit expires, so the cart is not held for good.
-		A paid callback's receipt keeps it Pending: the gateway confirms that payment later."""
+		A paid callback keeps it Pending while its job runs; its failed log keeps the receipt after that."""
+		if not result or result.status != "Pending" or paid_callback:
+			return result
 		timeout = getattr(self.get_gateway_settings(), "pending_timeout_seconds", None)
 		creation = getattr(self, "creation", None)
-		if not result or result.status != "Pending" or not timeout or not creation or receipt:
-			return result
-		if time_diff_in_seconds(now_datetime(), creation) < timeout:
+		if not timeout or not creation or time_diff_in_seconds(now_datetime(), creation) < timeout:
 			return result
 		return result.model_copy(update={"status": "Expired", "reason_code": "unconfirmed"})
-
-	def hold_receipt(self, transaction_ref: str | None):
-		"""Keep a paid callback's receipt while the gateway still says pending; the retry rolls back the row."""
-		if transaction_ref:
-			frappe.cache.set_value(
-				self.get_held_receipt_key(), transaction_ref, expires_in_sec=HELD_RECEIPT_SECONDS
-			)
-
-	def get_held_receipt(self) -> str | None:
-		return frappe.cache.get_value(self.get_held_receipt_key())
-
-	def get_held_receipt_key(self) -> str:
-		return f"bwh_payments:held_receipt:{self.doctype}:{self.name}"
 
 	def get_payment_result(self) -> PaymentResult:
 		return PaymentResult.model_validate(self.get_gateway_settings().get_payment_result(self.order_ref))
@@ -186,22 +174,30 @@ class GatewayPaymentRequestMixin:
 		if self.meta.has_field("status_reason"):
 			self.status_reason = None if is_paid else result.gateway_message
 
-	def record_late_payment(self, transaction_ref: str | None = None):
+	def record_late_payment(self, transaction_ref: str | None = None, retry_while_pending: bool = False):
 		"""Record a payment that arrived after the request closed. The status never changes."""
 		settings = self.get_gateway_settings()
 		if not settings.verify_late_payment or self.gateway_transaction_ref:
 			return
+		if self.is_late_payment_recorded:
+			self.add_late_receipt(transaction_ref)
+			return
 		result = self.get_payment_result()
+		if result.status == "Pending" and retry_while_pending:
+			raise PaidNotConfirmedError(_("{0} is still processing this payment").format(self.gateway))
 		if result.status != "Paid":
 			return
 
 		self.lock_row()
 		if self.gateway_transaction_ref:
 			return
-		receipt = transaction_ref or result.transaction_ref or self.get_held_receipt()
+		receipt = transaction_ref or result.transaction_ref
 		if receipt:
 			self.gateway_transaction_ref = receipt
-			self.save(ignore_permissions=True)
+		if self.meta.has_field("status_reason_code"):
+			# Marks a payment with no receipt as recorded, so a later sweep does not report it again.
+			self.status_reason_code = "paid_late"
+		self.save(ignore_permissions=True)
 
 		frappe.log_error(
 			title=_("{0} payment received for a closed request {1}").format(self.gateway, self.name),
@@ -209,6 +205,19 @@ class GatewayPaymentRequestMixin:
 		)
 		frappe.get_doc(self.ref_doctype, self.ref_docname).run_method("on_late_payment", self)
 		self.flags.late_payment = True
+
+	def add_late_receipt(self, transaction_ref: str | None):
+		"""A retried callback brings the receipt of a late payment that a poll already recorded."""
+		if not transaction_ref:
+			return
+		self.lock_row()
+		if not self.gateway_transaction_ref:
+			self.gateway_transaction_ref = transaction_ref
+			self.save(ignore_permissions=True)
+
+	@property
+	def is_late_payment_recorded(self) -> bool:
+		return self.meta.has_field("status_reason_code") and self.status_reason_code == "paid_late"
 
 	def release_if_unpaid(self) -> bool:
 		self.sync_status()

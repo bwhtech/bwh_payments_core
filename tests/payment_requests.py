@@ -27,6 +27,8 @@ class FakePaymentRequest(GatewayPaymentRequestMixin):
 		self.flags = frappe._dict()
 		self.meta = SimpleNamespace(has_field=lambda fieldname: fieldname in fields)
 		self.saves = []
+		for fieldname in fields:
+			setattr(self, fieldname, None)
 		for fieldname, value in values.items():
 			setattr(self, fieldname, value)
 		frappe.documents[(self.doctype, self.name)] = self

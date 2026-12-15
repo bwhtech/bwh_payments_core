@@ -8,7 +8,8 @@
 - An unknown ResultCode from a status query stays Pending and writes one Error Log per code per day. From a callback, it gives Not Paid.
 - A failure callback applies its status and reason directly. A paid callback that Daraja does not confirm yet makes the webhook job run again.
 - Keep the M-Pesa receipt when a status poll settles the payment before the callback arrives.
-- A request that is still Pending 15 minutes after it started expires with reason `unconfirmed` (gateway flag `pending_timeout_seconds`). A paid callback that Daraja did not confirm yet keeps it Pending, and its receipt is held for the poll that settles it.
+- A request that is still Pending 15 minutes after it started expires with reason `unconfirmed` (gateway flag `pending_timeout_seconds`). A paid callback that Daraja does not confirm yet keeps it Pending while its job retries.
+- A paid event on a closed request retries (`PaidNotConfirmedError`) while Daraja still says processing. `record_late_payment()` with no event records a payment a poll finds, once (reason `paid_late`), and a retried callback later adds its receipt.
 - Phone numbers accept ASCII digits only.
 - Add `normalize_mpesa_phone`, `format_mpesa_phone_for_display` and `mask_mpesa_phone`. Phone errors use new text.
 - Add `MpesaCredentialsError`. HTTP 400, 401 and 403 from Daraja OAuth raise it, with the Safaricom environment in the message. Consumer keys are stripped.
