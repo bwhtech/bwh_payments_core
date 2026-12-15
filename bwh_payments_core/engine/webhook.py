@@ -39,6 +39,13 @@ def handle(doctypes: Doctypes = DEFAULT_DOCTYPES):
 		return WEBHOOK_ACCEPTED
 
 	request_name = find_payment_request(event, doctypes)
+	if event.reference and request_name != event.reference:
+		frappe.log_error(
+			title=f"{gateway} webhook reference mismatch",
+			message=f"Webhook reference: {event.reference}, matched request: {request_name}",
+		)
+		log_webhook(gateway, event=event, status="Failed", doctypes=doctypes)
+		return reject()
 	if not request_name:
 		log_webhook(gateway, event=event, status="Failed", doctypes=doctypes)
 		return WEBHOOK_ACCEPTED
@@ -55,7 +62,11 @@ def handle(doctypes: Doctypes = DEFAULT_DOCTYPES):
 	# The gateway resends until it gets a 2xx, so a redelivery must not queue the event twice.
 	if event.event_id and frappe.db.exists(
 		"Integration Request",
-		{"integration_request_service": f"{gateway} Webhook", "request_id": event.event_id},
+		{
+			"integration_request_service": f"{gateway} Webhook",
+			"request_id": event.event_id,
+			"status": ["in", ["Queued", "Completed"]],
+		},
 	):
 		return WEBHOOK_ACCEPTED
 
@@ -139,9 +150,11 @@ def apply_event_as_administrator(payment_request, event: WebhookEvent):
 		if event.refund_id:
 			apply_refund_event(payment_request, event)
 		elif event.sync_status:
+			if event.transaction_ref:
+				payment_request.flags.webhook_transaction_ref = event.transaction_ref
 			payment_request.sync_status()
 		else:
-			payment_request.apply_webhook_status(event.status, event.event_id)
+			payment_request.apply_webhook_status(event.status, event.event_id, event.transaction_ref)
 
 
 def apply_refund_event(payment_request, event: WebhookEvent):
@@ -182,5 +195,6 @@ def log_webhook(
 		status=status,
 		reference_doctype=doctypes.payment_request,
 		reference_docname=reference_docname,
-		request_id=event.event_id if event else None,
+		# Only queued deliveries claim request_id, so a failed or rejected attempt cannot poison dedup.
+		request_id=event.event_id if event and status == "Queued" else None,
 	)

@@ -29,7 +29,7 @@ local = SimpleNamespace(lang="en", request_ip="127.0.0.1")
 
 
 class FakeDatabase:
-	currencies: ClassVar[set[str]] = {"AED", "BHD", "EUR", "INR", "JPY", "KWD", "QAR", "SAR", "USD"}
+	currencies: ClassVar[set[str]] = {"AED", "BHD", "EUR", "INR", "JPY", "KES", "KWD", "QAR", "SAR", "USD"}
 
 	def exists(self, doctype, name=None):
 		if doctype == "Currency":

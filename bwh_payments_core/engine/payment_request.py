@@ -130,6 +130,9 @@ class GatewayPaymentRequestMixin:
 			return
 
 		self.status = status
+		webhook_ref = self.flags.pop("webhook_transaction_ref", None)
+		if status == "Paid" and webhook_ref and not self.gateway_transaction_ref:
+			self.gateway_transaction_ref = webhook_ref
 		self.save(ignore_permissions=True)
 
 	def release_if_unpaid(self) -> bool:
@@ -312,7 +315,9 @@ class GatewayPaymentRequestMixin:
 		# Legacy ledger: entries refunded before Gateway Refund existed.
 		return [entry for entry in (self.refund_payment_entries or "").split(",") if entry]
 
-	def apply_webhook_status(self, status: str, event_id: str | None = None) -> bool:
+	def apply_webhook_status(
+		self, status: str, event_id: str | None = None, transaction_ref: str | None = None
+	) -> bool:
 		self.lock_row()
 
 		if event_id and self.last_webhook_event_id == event_id:
@@ -324,6 +329,8 @@ class GatewayPaymentRequestMixin:
 
 		self.status = status
 		self.last_webhook_event_id = event_id
+		if transaction_ref and not self.gateway_transaction_ref:
+			self.gateway_transaction_ref = transaction_ref
 		self.save(ignore_permissions=True)
 		return True
 
