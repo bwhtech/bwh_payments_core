@@ -44,6 +44,7 @@ A paid webhook event for a request that is Not Paid, Cancelled or Expired calls 
 | 4999, empty, query error 500.001.1001 | Pending | `processing` | n/a |
 | any other code, from a query | Pending | `unknown_result` (one Error Log per code per day) | n/a |
 | any other code, from a callback | Not Paid | `unknown_result` | no |
+| still Pending 15 minutes after the request started | Expired | `unconfirmed` | no |
 
 A failure callback applies its status directly. A paid callback still asks Daraja first. While Daraja does not confirm it, the webhook job fails and runs again.
 

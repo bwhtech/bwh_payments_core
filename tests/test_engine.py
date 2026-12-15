@@ -1,3 +1,5 @@
+import datetime
+
 import frappe
 import pytest
 from payment_requests import (
@@ -202,3 +204,44 @@ def test_a_gateway_that_does_not_verify_late_payments_never_queries():
 	assert settings.queries == 0
 	assert payment_request.gateway_transaction_ref is None
 	assert payment_request.status == "Cancelled"
+
+
+def make_overdue_request(seconds_old: int) -> FakePaymentRequest:
+	settings = FakeSettings(PaymentResult(status="Pending"), pending_timeout_seconds=900)
+	creation = datetime.datetime.now() - datetime.timedelta(seconds=seconds_old)
+	return FakePaymentRequest(settings, fields=REASON_FIELDS, creation=creation)
+
+
+def test_a_pending_request_expires_after_the_gateway_time_limit():
+	payment_request = make_overdue_request(901)
+
+	payment_request.sync_status()
+
+	assert payment_request.status == "Expired"
+	assert payment_request.status_reason_code == "unconfirmed"
+
+
+def test_a_pending_request_within_the_time_limit_stays_pending():
+	payment_request = make_overdue_request(60)
+
+	payment_request.sync_status()
+
+	assert payment_request.status == "Pending"
+	assert payment_request.saves == []
+
+
+def test_a_held_callback_receipt_keeps_the_request_pending_and_is_stored_once_paid():
+	payment_request = make_overdue_request(901)
+	log = FakeIntegrationRequest(
+		WebhookEvent(session_id="ws_CO_1", status="Paid", sync_status=True, transaction_ref="SLK4H7ABCD")
+	)
+	with pytest.raises(frappe.RetryBackgroundJobError):
+		webhook.process_webhook(log.name)
+
+	payment_request.sync_status()
+	assert payment_request.status == "Pending"
+
+	payment_request.settings.result = PaymentResult(status="Paid")
+	payment_request.sync_status()
+	assert payment_request.status == "Paid"
+	assert payment_request.gateway_transaction_ref == "SLK4H7ABCD"

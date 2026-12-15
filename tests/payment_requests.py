@@ -74,9 +74,15 @@ class FakeIntegrationRequest:
 class FakeSettings:
 	"""Gateway settings whose status query returns `result`; `queries` counts the calls."""
 
-	def __init__(self, result: PaymentResult | None = None, verify_late_payment: bool = False):
+	def __init__(
+		self,
+		result: PaymentResult | None = None,
+		verify_late_payment: bool = False,
+		pending_timeout_seconds: int | None = None,
+	):
 		self.result = result or PaymentResult(status="Pending")
 		self.verify_late_payment = verify_late_payment
+		self.pending_timeout_seconds = pending_timeout_seconds
 		self.queries = 0
 
 	def get_payment_result(self, session_id):

@@ -557,6 +557,15 @@ def test_a_phone_number_is_shown_in_full_or_masked():
 	assert mask_mpesa_phone("12345") == ""
 
 
+def test_a_phone_with_non_ascii_digits_is_refused():
+	assert normalize_mpesa_phone("2547\u0661\u0662\u0663\u0664\u0665\u0666\u0667\u0668") is None
+	assert normalize_mpesa_phone("0712345678") == "254712345678"
+
+
+def test_mpesa_expires_a_request_still_pending_after_fifteen_minutes():
+	assert MpesaGateway.pending_timeout_seconds == 900
+
+
 def test_mpesa_asks_for_a_phone_names_its_receipt_and_verifies_late_payments():
 	assert MpesaGateway.collects_phone is True
 	assert MpesaGateway.receipt_label == "M-Pesa receipt"

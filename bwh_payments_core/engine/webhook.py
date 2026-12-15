@@ -167,7 +167,8 @@ def apply_payment_event(payment_request, event: WebhookEvent):
 		payment_request.sync_status()
 		if event.status == "Paid" and payment_request.status == "Pending":
 			# The gateway's own query does not say paid yet, so the job runs again later.
-			# Each retry applies the receipt again.
+			# Each retry applies the receipt again, and a later poll that settles it finds the held one.
+			payment_request.hold_receipt(event.transaction_ref)
 			raise GatewayUnavailableError(
 				_("{0} is still processing this payment").format(payment_request.gateway)
 			)

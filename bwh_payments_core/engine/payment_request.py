@@ -1,6 +1,6 @@
 import frappe
 from frappe import _
-from frappe.utils.data import cstr, flt
+from frappe.utils.data import cstr, flt, now_datetime, time_diff_in_seconds
 
 from bwh_payments_core.currency import get_minor_unit_exponent
 from bwh_payments_core.engine import DEFAULT_DOCTYPES, Doctypes
@@ -11,6 +11,7 @@ from bwh_payments_core.utils import is_local_path
 REFUNDABLE_STATUSES = ("Paid", "Partially Refunded")
 WEBHOOK_WRITABLE_STATUSES = ("Paid", "Not Paid", "Cancelled", "Expired")
 CLOSED_STATUSES = ("Not Paid", "Cancelled", "Expired")
+HELD_RECEIPT_SECONDS = 86400
 
 
 class GatewayPaymentRequestMixin:
@@ -117,18 +118,42 @@ class GatewayPaymentRequestMixin:
 		}
 
 	def sync_status(self):
-		webhook_ref = self.flags.pop("webhook_transaction_ref", None)
+		webhook_ref = self.flags.pop("webhook_transaction_ref", None) or self.get_held_receipt()
 		# Asking the gateway may capture, so a request that is no longer Pending never asks.
 		result = self.get_payment_result() if self.status == "Pending" else None
 
 		# Locked after the slow gateway call, or a webhook committed meanwhile raises TimestampMismatchError.
 		self.lock_row()
 
-		status_changed = self.apply_synced_status(result)
+		status_changed = self.apply_synced_status(self.expire_if_overdue(result, webhook_ref))
 		# A poll can settle the payment before the callback brings the receipt.
 		receipt_added = self.set_transaction_ref(webhook_ref)
 		if status_changed or receipt_added:
 			self.save(ignore_permissions=True)
+
+	def expire_if_overdue(self, result: PaymentResult | None, receipt: str | None) -> PaymentResult | None:
+		"""A result still Pending past the gateway's time limit expires, so the cart is not held for good.
+		A paid callback's receipt keeps it Pending: the gateway confirms that payment later."""
+		timeout = getattr(self.get_gateway_settings(), "pending_timeout_seconds", None)
+		creation = getattr(self, "creation", None)
+		if not result or result.status != "Pending" or not timeout or not creation or receipt:
+			return result
+		if time_diff_in_seconds(now_datetime(), creation) < timeout:
+			return result
+		return result.model_copy(update={"status": "Expired", "reason_code": "unconfirmed"})
+
+	def hold_receipt(self, transaction_ref: str | None):
+		"""Keep a paid callback's receipt while the gateway still says pending; the retry rolls back the row."""
+		if transaction_ref:
+			frappe.cache.set_value(
+				self.get_held_receipt_key(), transaction_ref, expires_in_sec=HELD_RECEIPT_SECONDS
+			)
+
+	def get_held_receipt(self) -> str | None:
+		return frappe.cache.get_value(self.get_held_receipt_key())
+
+	def get_held_receipt_key(self) -> str:
+		return f"bwh_payments:held_receipt:{self.doctype}:{self.name}"
 
 	def get_payment_result(self) -> PaymentResult:
 		return PaymentResult.model_validate(self.get_gateway_settings().get_payment_result(self.order_ref))
@@ -173,7 +198,7 @@ class GatewayPaymentRequestMixin:
 		self.lock_row()
 		if self.gateway_transaction_ref:
 			return
-		receipt = transaction_ref or result.transaction_ref
+		receipt = transaction_ref or result.transaction_ref or self.get_held_receipt()
 		if receipt:
 			self.gateway_transaction_ref = receipt
 			self.save(ignore_permissions=True)

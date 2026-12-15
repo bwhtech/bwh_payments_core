@@ -31,7 +31,7 @@ from bwh_payments_core.utils import add_reference_id
 MPESA_SUPPORTED_CURRENCIES = ("KES",)
 EAT_TIMEZONE = datetime.timezone(datetime.timedelta(hours=3))
 
-KENYAN_MOBILE = re.compile(r"254[17]\d{8}")
+KENYAN_MOBILE = re.compile(r"254[17]\d{8}", re.ASCII)
 PHONE_INPUT_LIMIT = 20
 ACCOUNT_REFERENCE_LIMIT = 12
 TRANSACTION_DESC_LIMIT = 13
@@ -74,6 +74,8 @@ class MpesaGateway(PaymentGatewayBase):
 	collects_phone = True
 	receipt_label = "M-Pesa receipt"
 	verify_late_payment = True
+	# The prompt lasts about a minute; Daraja can still say 4999 long after.
+	pending_timeout_seconds = 900
 
 	def get_gateway_name(self) -> str:
 		return "M-Pesa"
@@ -328,7 +330,7 @@ def normalize_mpesa_phone(phone: str | None) -> str | None:
 	if not raw or len(raw) > PHONE_INPUT_LIMIT:
 		return None
 
-	digits = re.sub(r"\D", "", raw)
+	digits = re.sub(r"\D", "", raw, flags=re.ASCII)
 	if digits.startswith("2540") and len(digits) == 13:
 		digits = "254" + digits[4:]
 	elif digits.startswith("0") and len(digits) == 10:

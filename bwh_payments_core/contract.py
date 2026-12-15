@@ -25,6 +25,8 @@ class PaymentGatewayBase(ABC):
 	receipt_label: str | None = None
 	# A status query never captures money, so a paid event on a closed request can be checked safely.
 	verify_late_payment: bool = False
+	# A request still Pending this long after it started expires; None waits for the gateway.
+	pending_timeout_seconds: int | None = None
 
 	@abstractmethod
 	def create_session(
