@@ -189,7 +189,7 @@ class GatewayPaymentRequestMixin:
 			return
 
 		self.lock_row()
-		if self.gateway_transaction_ref:
+		if self.gateway_transaction_ref or self.is_late_payment_recorded:
 			return
 		receipt = transaction_ref or result.transaction_ref
 		if receipt:
