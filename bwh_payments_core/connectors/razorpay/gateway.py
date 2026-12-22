@@ -9,7 +9,12 @@ from frappe import _
 from frappe.utils import validate_email_address
 from frappe.utils.data import flt
 
-from bwh_payments_core.connectors.razorpay.base import BaseRazorpayClient, RazorpayPaymentLink
+from bwh_payments_core.connectors import GatewayRefusedError
+from bwh_payments_core.connectors.razorpay.base import (
+	BaseRazorpayClient,
+	RazorpayPaymentLink,
+	RazorpayRefund,
+)
 from bwh_payments_core.connectors.razorpay.live import LiveRazorpayClient
 from bwh_payments_core.connectors.razorpay.stub import StubRazorpayClient
 from bwh_payments_core.contract import PaymentGatewayBase
@@ -29,11 +34,12 @@ RAZORPAY_LINK_STATUS_MAP = {
 RAZORPAY_AUTHORISED_STATUS = "authorized"
 RAZORPAY_CANCELLED_STATUS = "cancelled"
 RAZORPAY_CAPTURED_STATUS = "captured"
+RAZORPAY_REFUNDABLE_STATUSES = (RAZORPAY_CAPTURED_STATUS, "refunded")
 RAZORPAY_PAID_EVENT = "payment_link.paid"
 RAZORPAY_REFUND_EVENTS = ("refund.created", "refund.processed", "refund.failed")
 # Payments taken before Payment Links (e.g. imported from frappe/payments) are keyed on the payment id.
 RAZORPAY_PAYMENT_ID_PREFIX = "pay_"
-RAZORPAY_ACCEPTED_REFUND_STATUSES = ("processed", "pending")
+RAZORPAY_FAILED_REFUND_STATUS = "failed"
 
 # Title case: `dict(frappe.request.headers)` drops werkzeug's case-insensitivity.
 RAZORPAY_SIGNATURE_HEADER = "X-Razorpay-Signature"
@@ -57,6 +63,7 @@ class RazorpayGateway(PaymentGatewayBase):
 	logo_dark_file = "razorpay-dark.svg"
 	description = "Cards, UPI, netbanking and wallets. India."
 	docs_url = "https://dashboard.razorpay.com/app/website-app-settings/webhooks"
+	idempotent_refunds = True
 
 	def get_gateway_name(self) -> str:
 		return "Razorpay"
@@ -177,7 +184,7 @@ class RazorpayGateway(PaymentGatewayBase):
 
 	def get_refund_status(self, session_id: str, refund_id: str) -> RefundResult:
 		refund = self.get_client().get_refund(refund_id)
-		return RefundResult(refund_id=refund.id, status=refund.status)
+		return RefundResult(refund_id=refund.id, status=read_refund_status(refund))
 
 	def get_transaction_ref(self, session_id: str) -> str | None:
 		payments = self.get_client().get_payment_link(session_id).payments or []
@@ -187,21 +194,38 @@ class RazorpayGateway(PaymentGatewayBase):
 					return payment.payment_id
 		return None
 
-	def refund_payment(self, session_id: str, amount: float, currency: str | None = None) -> RefundResult:
+	def refund_payment(
+		self,
+		session_id: str,
+		amount: float,
+		currency: str | None = None,
+		*,
+		idempotency_key: str | None = None,
+		transaction_ref: str | None = None,
+	) -> RefundResult:
 		currency = currency or self.currency
-		client = self.get_client()
-		if session_id.startswith(RAZORPAY_PAYMENT_ID_PREFIX):
-			payment_id = session_id
-		else:
-			payment_id = get_captured_payment_id(client.get_payment_link(session_id))
-
-		refund = client.create_refund(payment_id, to_minor_units(amount, currency))
-		if refund.status not in RAZORPAY_ACCEPTED_REFUND_STATUSES:
-			frappe.throw(_("Refund failed with status: {0}").format(refund.status))
+		payment_id = transaction_ref or self.find_refundable_payment_id(session_id)
+		refund = self.get_client().create_refund(
+			payment_id, to_minor_units(amount, currency), idempotency_key=idempotency_key
+		)
+		status = read_refund_status(refund)
+		if status == RAZORPAY_FAILED_REFUND_STATUS:
+			frappe.throw(_("Refund failed with status: {0}").format(refund.status), exc=GatewayRefusedError)
 
 		if refund.amount is not None:
 			amount = flt(from_minor_units(refund.amount, currency))
-		return RefundResult(refund_id=refund.id, status=refund.status, amount=amount)
+		return RefundResult(refund_id=refund.id, status=status, amount=amount)
+
+	def find_refundable_payment_id(self, session_id: str) -> str:
+		if session_id.startswith(RAZORPAY_PAYMENT_ID_PREFIX):
+			return session_id
+		return get_refundable_payment_id(self.get_client().get_payment_link(session_id))
+
+
+def read_refund_status(refund: RazorpayRefund) -> str:
+	"""A missing or unknown status is no proof of either outcome, so the refund stays pending."""
+	status = (refund.status or "").strip().casefold()
+	return status if status in ("processed", RAZORPAY_FAILED_REFUND_STATUS) else "pending"
 
 
 def read_refund_event(event: dict, event_id: str) -> WebhookEvent:
@@ -238,14 +262,16 @@ def has_authorised_payment(payment_link: RazorpayPaymentLink) -> bool:
 	)
 
 
-def get_captured_payment_id(payment_link: RazorpayPaymentLink) -> str:
+def get_refundable_payment_id(payment_link: RazorpayPaymentLink) -> str:
 	for payment in payment_link.payments or []:
-		if (payment.status or "").strip().casefold() == RAZORPAY_CAPTURED_STATUS:
+		# A full refund whose answer was lost leaves the payment "refunded"; sending it again finds it.
+		if (payment.status or "").strip().casefold() in RAZORPAY_REFUNDABLE_STATUSES:
 			return payment.payment_id
 
 	frappe.throw(
 		_(
 			"Razorpay has no captured payment for this link. An authorised but uncaptured payment has to be"
 			" refunded from the Razorpay dashboard."
-		)
+		),
+		exc=GatewayRefusedError,
 	)

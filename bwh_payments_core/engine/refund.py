@@ -52,6 +52,10 @@ class GatewayRefundMixin:
 		self.reload()
 
 	def apply_gateway_result(self, result: RefundResult):
+		self.lock_row()
+		# Another worker sent the same key and settled it first.
+		if self.status != "Pending":
+			return
 		self.refund_id = result.refund_id or self.refund_id
 		self.status = normalise_refund_status(result.status)
 		self.save(ignore_permissions=True)
@@ -71,6 +75,9 @@ class GatewayRefundMixin:
 		return True
 
 	def mark_failed(self, error: str):
+		self.lock_row()
+		if self.status != "Pending":
+			return
 		self.status = "Failed"
 		self.error = error
 		self.save(ignore_permissions=True)

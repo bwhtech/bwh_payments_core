@@ -2,7 +2,7 @@ import frappe
 from frappe import _
 from frappe.utils.data import cstr, flt, now_datetime, time_diff_in_seconds
 
-from bwh_payments_core.connectors import PaidNotConfirmedError
+from bwh_payments_core.connectors import GatewayRefusedError, PaidNotConfirmedError
 from bwh_payments_core.currency import get_minor_unit_exponent
 from bwh_payments_core.engine import DEFAULT_DOCTYPES, Doctypes
 from bwh_payments_core.engine.checkout import get_return_url
@@ -304,6 +304,8 @@ class GatewayPaymentRequestMixin:
 				)
 			)
 
+		# Read first: an error past the commit below leaves the refund Pending.
+		settings = self.get_gateway_settings()
 		refund = frappe.get_doc(
 			{
 				"doctype": self.doctypes.refund,
@@ -316,15 +318,35 @@ class GatewayPaymentRequestMixin:
 		# Commit before the slow gateway call (drops the lock); the Pending refund now holds its amount.
 		frappe.db.commit()  # nosemgrep: frappe-manual-commit
 
-		try:
-			result = self.get_gateway_settings().refund_payment(self.order_ref, amount, self.currency_code)
-		except Exception as error:
-			refund.mark_failed(str(error))
+		if refusal := self.dispatch_refund(settings, refund):
 			frappe.db.commit()  # nosemgrep: frappe-manual-commit
-			raise
-
-		refund.apply_gateway_result(RefundResult.model_validate(result or {}))
+			raise refusal
 		return refund
+
+	def dispatch_refund(self, settings, refund) -> Exception | None:
+		"""Send the refund and apply the answer. A refusal fails the refund and is returned. With no answer,
+		the refund stays Pending and keeps its amount reserved, so the money cannot go back twice."""
+		try:
+			result = self.send_refund(settings, refund)
+		except Exception as error:
+			if is_refusal(settings, error):
+				refund.mark_failed(str(error))
+				return error
+			frappe.clear_last_message()
+			frappe.log_error(title=_("No answer from {0} for refund {1}").format(self.gateway, refund.name))
+			return None
+		refund.apply_gateway_result(result)
+		return None
+
+	def send_refund(self, settings, refund) -> RefundResult:
+		# Passed only to gateways that opt in, so the others keep their signature.
+		keywords = (
+			{"idempotency_key": refund.name, "transaction_ref": self.gateway_transaction_ref}
+			if settings.idempotent_refunds
+			else {}
+		)
+		result = settings.refund_payment(self.order_ref, flt(refund.amount), self.currency_code, **keywords)
+		return RefundResult.model_validate(result or {})
 
 	def sync_refunds(self):
 		# Not check_permission: it is skipped when an earlier save set flags.ignore_permissions.
@@ -333,6 +355,7 @@ class GatewayPaymentRequestMixin:
 
 	def update_pending_refunds(self):
 		settings = self.get_gateway_settings()
+		self.resend_unanswered_refunds(settings)
 		for name in frappe.get_all(
 			self.doctypes.refund,
 			filters={"payment_request": self.name, "status": "Pending", "refund_id": ["is", "set"]},
@@ -345,12 +368,26 @@ class GatewayPaymentRequestMixin:
 
 		self.record_unknown_refunds(settings)
 
+	def resend_unanswered_refunds(self, settings=None):
+		"""The same key makes the gateway return the refund it already made, or make it now."""
+		settings = settings or self.get_gateway_settings()
+		if not settings.idempotent_refunds:
+			return
+		for name in self.get_unanswered_refunds():
+			if self.dispatch_refund(settings, frappe.get_doc(self.doctypes.refund, name)):
+				# The refund is now Failed with its reason; the others still have to be sent.
+				frappe.clear_last_message()
+
+	def get_unanswered_refunds(self) -> list[str]:
+		return frappe.get_all(
+			self.doctypes.refund,
+			filters={"payment_request": self.name, "refund_id": ["is", "not set"], "status": "Pending"},
+			pluck="name",
+		)
+
 	def record_unknown_refunds(self, settings):
 		# One of our refunds still waiting for its id may be among them; recording it now would count it twice.
-		if frappe.db.exists(
-			self.doctypes.refund,
-			{"payment_request": self.name, "refund_id": ["is", "not set"], "status": "Pending"},
-		):
+		if self.get_unanswered_refunds():
 			return
 
 		known = set(frappe.get_all(self.doctypes.refund, {"payment_request": self.name}, pluck="refund_id"))
@@ -425,6 +462,11 @@ class GatewayPaymentRequestMixin:
 		self.set_status_details(details)
 		self.save(ignore_permissions=True)
 		return True
+
+
+def is_refusal(settings, error: Exception) -> bool:
+	"""A gateway without refund keys cannot be asked again, so any error fails its refund."""
+	return not settings.idempotent_refunds or isinstance(error, GatewayRefusedError)
 
 
 def get_original_payment_entry(payment_entry: str | int) -> str:

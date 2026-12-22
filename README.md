@@ -16,6 +16,8 @@ Every gateway extends `bwh_payments_core.contract.PaymentGatewayBase`. These cla
 | `receipt_label` | `None` | `"M-Pesa receipt"` | The name of `gateway_transaction_ref` for shoppers. With `None`, do not show the reference. |
 | `verify_late_payment` | `False` | `True` | A status query never captures money. The engine can check a paid event that arrives after the request closed. |
 
+`idempotent_refunds` (default `False`, `True` for Razorpay) means that the gateway accepts a key for each refund. The engine then keeps a refund without an answer Pending and sends it again with the same key, from `sync_refunds` or the refund webhook. Only `GatewayRefusedError` fails such a refund. Run `update_pending_refunds()` on a schedule for requests with a Pending refund: a refund request that never reached the gateway sends no webhook.
+
 `get_payment_result(session_id)` returns a `PaymentResult` (`status`, `reason_code`, `gateway_code`, `gateway_message`, `transaction_ref`). The default calls `get_payment_status` and sets only `status`. `sync_status` uses it. When the host's Gateway Payment Request has the fields `status_reason_code` and `status_reason`, the engine writes the reason to them and clears them when the request becomes Paid. `status_reason` holds the gateway's own text: do not show it to shoppers.
 
 A paid webhook event for a request that is Not Paid, Cancelled or Expired calls `record_late_payment` when `verify_late_payment` is set. When the gateway confirms the payment, the engine stores the receipt, writes an Error Log, and runs `on_late_payment(payment_request)` on the reference document. The status does not change, and the webhook's Integration Request becomes Failed.

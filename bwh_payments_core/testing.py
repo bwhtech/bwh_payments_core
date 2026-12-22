@@ -1,7 +1,5 @@
 # Refunds and webhook logs commit: use without_commits(), or remove_test_gateway() after rollback.
 
-from contextlib import contextmanager
-
 import frappe
 from werkzeug.test import EnvironBuilder
 from werkzeug.wrappers import Request
@@ -11,21 +9,14 @@ from bwh_payments_core.currency import to_minor_units
 from bwh_payments_core.engine import DEFAULT_DOCTYPES, webhook
 from bwh_payments_core.utils import run_as_administrator
 
+# Hosts import it from here.
+from bwh_payments_core.utils import without_commits as without_commits
+
 DOCTYPES = DEFAULT_DOCTYPES
 TEST_GATEWAY = "Test Gateway"
 SETTINGS = "Razorpay Gateway Settings"
 WEBHOOK_SECRET = "bwh_payments_core_test_webhook_secret"
 REFUND_STATUSES = {"Pending": "pending", "Processed": "processed", "Failed": "failed"}
-
-
-@contextmanager
-def without_commits():
-	# Leave before the class rollback runs: inside, rollback is a no-op too.
-	frappe.db._disable_transaction_control += 1
-	try:
-		yield
-	finally:
-		frappe.db._disable_transaction_control -= 1
 
 
 def reset():
@@ -70,6 +61,11 @@ def pay(payment_request: str):
 
 def set_next_refund_status(status: str):
 	StubRazorpayClient.next_refund_status = REFUND_STATUSES[status]
+
+
+def lose_next_refund_answer():
+	"""The gateway makes the next refund, but its answer is lost on the way back."""
+	StubRazorpayClient.lose_next_refund_answer = True
 
 
 def set_refund_status(refund: str, status: str):
