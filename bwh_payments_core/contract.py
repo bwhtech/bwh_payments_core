@@ -27,6 +27,10 @@ class PaymentGatewayBase(ABC):
 	verify_late_payment: bool = False
 	# A request still Pending this long after it started expires; None waits for the gateway.
 	pending_timeout_seconds: int | None = None
+	# `refund_payment` also takes `idempotency_key` (the same key always names the same refund) and
+	# `transaction_ref` (the settled payment's id, when known). Only `GatewayRefusedError` fails such a
+	# refund: after any other error the gateway may have made it, so it stays Pending and is sent again.
+	idempotent_refunds: bool = False
 
 	@abstractmethod
 	def create_session(
@@ -48,7 +52,8 @@ class PaymentGatewayBase(ABC):
 		return PaymentResult(status=self.get_payment_status(session_id))
 
 	@abstractmethod
-	def refund_payment(self, session_id: str, amount: float, currency: str | None = None) -> RefundResult: ...
+	def refund_payment(self, session_id: str, amount: float, currency: str | None = None) -> RefundResult:
+		"""See `idempotent_refunds` for the two extra keywords."""
 
 	@abstractmethod
 	def handle_webhook(self, payload: bytes, headers: dict) -> WebhookEvent | None:
