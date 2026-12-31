@@ -4,7 +4,12 @@ import frappe
 from werkzeug.test import EnvironBuilder
 from werkzeug.wrappers import Request
 
-from bwh_payments_core.connectors.razorpay.stub import StubRazorpayClient, build_refund_event, sign_payload
+from bwh_payments_core.connectors.razorpay.stub import (
+	StubRazorpayClient,
+	build_refund_event,
+	sign_checkout_payment,
+	sign_payload,
+)
 from bwh_payments_core.currency import to_minor_units
 from bwh_payments_core.engine import DEFAULT_DOCTYPES, webhook
 from bwh_payments_core.utils import run_as_administrator
@@ -17,6 +22,17 @@ TEST_GATEWAY = "Test Gateway"
 SETTINGS = "Razorpay Gateway Settings"
 WEBHOOK_SECRET = "bwh_payments_core_test_webhook_secret"
 REFUND_STATUSES = {"Pending": "pending", "Processed": "processed", "Failed": "failed"}
+
+# What GET /payments/{id} says for each payment method a caller can ask `pay` for.
+PAYMENT_METHOD_RESPONSES = {
+	"upi": {"method": "upi"},
+	"card_credit": {"method": "card", "card": {"type": "credit"}},
+	"card_debit": {"method": "card", "card": {"type": "debit"}},
+	"netbanking": {"method": "netbanking"},
+	"wallet": {"method": "wallet"},
+	"emi": {"method": "emi"},
+	"paylater": {"method": "paylater"},
+}
 
 
 def reset():
@@ -52,11 +68,24 @@ def remove_test_gateway(name: str = TEST_GATEWAY):
 	frappe.delete_doc(DOCTYPES.profile, name, ignore_missing=True, ignore_permissions=True, force=True)
 
 
-def pay(payment_request: str):
+def pay(payment_request: str, payment_method: str = "upi"):
+	"""`payment_method` is a key of PAYMENT_METHOD_RESPONSES."""
 	doc = frappe.get_doc(DOCTYPES.payment_request, payment_request)
-	StubRazorpayClient.pay(doc.order_ref)
+	StubRazorpayClient.pay(doc.order_ref, PAYMENT_METHOD_RESPONSES[payment_method])
 	with run_as_administrator():
 		doc.sync_status()
+
+
+def complete_embedded_checkout(payment_request: str, payment_method: str = "upi") -> dict:
+	"""The shopper pays in an embedded checkout. Returns what its script hands the page."""
+	order_id = frappe.db.get_value(DOCTYPES.payment_request, payment_request, "order_ref")
+	payment_id = StubRazorpayClient.pay(order_id, PAYMENT_METHOD_RESPONSES[payment_method])
+	key_secret = frappe.get_single(SETTINGS).get_password("key_secret")
+	return {
+		"razorpay_payment_id": payment_id,
+		"razorpay_order_id": order_id,
+		"razorpay_signature": sign_checkout_payment(order_id, payment_id, key_secret),
+	}
 
 
 def set_next_refund_status(status: str):

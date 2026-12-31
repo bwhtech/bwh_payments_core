@@ -70,6 +70,11 @@ class FakeCache:
 cache = FakeCache()
 
 
+def get_all(doctype, filters=None, pluck=None, **kwargs):
+	"""No rows; a test that needs a table patches this."""
+	return []
+
+
 class FakeDocument(_dict):
 	def insert(self, ignore_permissions=False):
 		inserted_docs.append(self)

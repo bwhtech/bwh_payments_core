@@ -1,6 +1,12 @@
 from abc import ABC, abstractmethod
 
-from bwh_payments_core.models import CheckoutSession, PaymentResult, RefundResult, WebhookEvent
+from bwh_payments_core.models import (
+	CheckoutSession,
+	EmbeddedCheckout,
+	PaymentResult,
+	RefundResult,
+	WebhookEvent,
+)
 
 
 class PaymentGatewayBase(ABC):
@@ -27,6 +33,8 @@ class PaymentGatewayBase(ABC):
 	verify_late_payment: bool = False
 	# A request still Pending this long after it started expires; None waits for the gateway.
 	pending_timeout_seconds: int | None = None
+	# The gateway can check out inside the caller's page: see `create_embedded_session`.
+	supports_embedded_checkout: bool = False
 	# `refund_payment` also takes `idempotency_key` (the same key always names the same refund) and
 	# `transaction_ref` (the settled payment's id, when known). Only `GatewayRefusedError` fails such a
 	# refund: after any other error the gateway may have made it, so it stays Pending and is sent again.
@@ -41,8 +49,12 @@ class PaymentGatewayBase(ABC):
 		reference: str | None = None,
 		customer: dict | None = None,
 		return_url: str | None = None,
+		description: str | None = None,
 	) -> CheckoutSession:
-		"""With `return_url`, every way back from the checkout (paid, failed, cancelled) goes there."""
+		"""With `return_url`, every way back from the checkout (paid, failed, cancelled) goes there.
+
+		`description` is shown at the checkout by gateways that can.
+		"""
 
 	@abstractmethod
 	def get_payment_status(self, session_id: str) -> str:
@@ -59,6 +71,24 @@ class PaymentGatewayBase(ABC):
 	@abstractmethod
 	def handle_webhook(self, payload: bytes, headers: dict) -> WebhookEvent | None:
 		"""Verify the signature, then return the event, or None to ignore the delivery."""
+
+	def create_embedded_session(
+		self,
+		amount: float,
+		currency: str,
+		reference: str | None = None,
+		customer: dict | None = None,
+		description: str | None = None,
+	) -> EmbeddedCheckout:
+		"""Only called when `supports_embedded_checkout` is set."""
+		raise NotImplementedError
+
+	def verify_embedded_payment(self, session_id: str, payload: dict) -> str:
+		"""Check what the browser script handed the page, then return a Gateway Payment Request `status`.
+
+		Raise `frappe.ValidationError` when the payload is not the gateway's own.
+		"""
+		raise NotImplementedError
 
 	def cancel_session(self, session_id: str) -> bool:
 		return False
@@ -77,6 +107,10 @@ class PaymentGatewayBase(ABC):
 
 	def get_transaction_ref(self, session_id: str) -> str | None:
 		"""The gateway's id for the settled payment, or None when it cannot say."""
+		return None
+
+	def get_payment_method(self, session_id: str, transaction_ref: str | None = None) -> str | None:
+		"""How the settled payment was made, such as `upi` or `card_credit`, or None when it cannot say."""
 		return None
 
 	def get_gateway_name(self) -> str:

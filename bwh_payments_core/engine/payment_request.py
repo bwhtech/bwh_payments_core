@@ -6,8 +6,13 @@ from bwh_payments_core.connectors import GatewayRefundFailedError, GatewayRefuse
 from bwh_payments_core.currency import get_minor_unit_exponent
 from bwh_payments_core.engine import DEFAULT_DOCTYPES, Doctypes
 from bwh_payments_core.engine.checkout import get_return_url
-from bwh_payments_core.models import CheckoutSession, PaymentResult, RefundResult
-from bwh_payments_core.utils import is_local_path
+from bwh_payments_core.models import CheckoutSession, EmbeddedCheckout, PaymentResult, RefundResult
+from bwh_payments_core.utils import (
+	is_local_path,
+	reload_for_update,
+	run_as_administrator,
+	without_commits,
+)
 
 REFUNDABLE_STATUSES = ("Paid", "Partially Refunded")
 WEBHOOK_WRITABLE_STATUSES = ("Paid", "Not Paid", "Cancelled", "Expired")
@@ -51,6 +56,8 @@ class GatewayPaymentRequestMixin:
 			self.create_session()
 		elif not self.is_new() and self.has_value_changed("status") and self.status == "Paid":
 			self.gateway_transaction_ref = self.gateway_transaction_ref or self.fetch_transaction_ref()
+			if self.meta.has_field("payment_method"):
+				self.payment_method = self.payment_method or self.fetch_payment_method()
 
 	def on_update(self):
 		# frappe/payments convention, so apps written for it settle orders unchanged.
@@ -69,17 +76,20 @@ class GatewayPaymentRequestMixin:
 		return frappe.get_single(gateway_settings)
 
 	def create_session(self):
-		# Passed only when set, so gateways written before return_url keep working.
-		return_url = (
-			{"return_url": get_return_url(self.return_endpoint, self.name)} if self.redirect_to else {}
-		)
+		settings = self.get_gateway_settings()
+		if self.is_embedded_checkout() and settings.supports_embedded_checkout:
+			self.create_embedded_session(settings)
+			return
+
+		if self.meta.has_field("checkout"):
+			self.checkout = "Redirect"
 		session = CheckoutSession.model_validate(
-			self.get_gateway_settings().create_session(
+			settings.create_session(
 				flt(self.amount),
 				self.currency_code,
 				reference=self.name,
 				customer=self.get_customer_details(),
-				**return_url,
+				**self.get_optional_session_arguments(),
 			)
 		)
 		self.order_ref = session.session_id
@@ -88,13 +98,72 @@ class GatewayPaymentRequestMixin:
 		self.cancel_url = session.cancel_url
 		self.failure_url = session.failure_url
 
+	def create_embedded_session(self, settings):
+		session = EmbeddedCheckout.model_validate(
+			settings.create_embedded_session(
+				flt(self.amount),
+				self.currency_code,
+				reference=self.name,
+				customer=self.get_customer_details(),
+				description=getattr(self, "description", None),
+			)
+		)
+		self.order_ref = session.session_id
+		self.checkout_options = frappe.as_json(session.model_dump(exclude={"session_id"}))
+
+	def is_embedded_checkout(self) -> bool:
+		return getattr(self, "checkout", None) == "Embedded"
+
+	def get_embedded_checkout(self) -> EmbeddedCheckout:
+		self.validate_embedded_checkout()
+		return EmbeddedCheckout(session_id=self.order_ref, **frappe.parse_json(self.checkout_options))
+
+	def confirm_embedded_payment(self, payload: dict) -> str:
+		"""Apply what the embedded checkout handed the page, once the gateway vouches for it."""
+		self.validate_embedded_checkout()
+		if self.status == "Pending":
+			status = self.get_gateway_settings().verify_embedded_payment(self.order_ref, payload)
+			# The pay page is often a guest's, and settling the order downstream needs a real user.
+			with run_as_administrator():
+				self.apply_webhook_status(status)
+		return self.status
+
+	def validate_embedded_checkout(self):
+		if not self.is_embedded_checkout():
+			frappe.throw(_("Payment {0} is not an embedded checkout").format(self.name))
+
+	def get_optional_session_arguments(self) -> dict:
+		# Passed only when set, so gateways written before these arguments keep working.
+		arguments = {}
+		if self.redirect_to:
+			arguments["return_url"] = get_return_url(self.return_endpoint, self.name)
+		if description := getattr(self, "description", None):
+			arguments["description"] = description
+		return arguments
+
 	def fetch_transaction_ref(self) -> str | None:
+		return self.fetch_from_gateway(
+			lambda settings: settings.get_transaction_ref(self.order_ref),
+			_("Could not read the settled transaction for {0}").format(self.name),
+		)
+
+	def fetch_payment_method(self) -> str | None:
+		return self.fetch_from_gateway(
+			lambda settings: settings.get_payment_method(
+				self.order_ref, transaction_ref=self.gateway_transaction_ref
+			),
+			_("Could not read the payment method for {0}").format(self.name),
+		)
+
+	def fetch_from_gateway(self, read, error_title: str):
+		"""The payment stands without what is read here, so a failed lookup must not block it."""
 		try:
-			return self.get_gateway_settings().get_transaction_ref(self.order_ref)
+			# Live clients log each call, and that commit would drop the settlement lock mid-save.
+			with without_commits():
+				return read(self.get_gateway_settings())
 		except Exception:
-			# Only refunds raised outside this app need it, so a failed lookup must not block the payment.
 			frappe.clear_last_message()
-			frappe.log_error(title=_("Could not read the settled transaction for {0}").format(self.name))
+			frappe.log_error(title=error_title)
 			return None
 
 	def get_customer_details(self) -> dict:
@@ -242,8 +311,13 @@ class GatewayPaymentRequestMixin:
 		return flt(flt(self.amount, precision) - flt(self.refund_amount, precision), precision)
 
 	def get_pending_refund_amount(self) -> float:
-		pending = frappe.get_all(
-			self.doctypes.refund, filters={"payment_request": self.name, "status": "Pending"}, pluck="amount"
+		# A locking read, so a refund another worker reserved after this transaction's snapshot counts.
+		pending = frappe.db.get_values(
+			self.doctypes.refund,
+			{"payment_request": self.name, "status": "Pending"},
+			"amount",
+			for_update=True,
+			pluck=True,
 		)
 		return sum(flt(amount) for amount in pending)
 
@@ -257,15 +331,7 @@ class GatewayPaymentRequestMixin:
 		return "Partially Refunded"
 
 	def lock_row(self):
-		frappe.db.get_value(
-			self.doctype,
-			self.name,
-			["amount", "refund_amount", "status"],
-			for_update=True,
-		)
-		# A plain reload reads this transaction's REPEATABLE READ snapshot, which can predate the lock.
-		self.flags.for_update = True
-		self.reload()
+		reload_for_update(self)
 
 	def refund(self, amount: float | None = None, payment_entry: str | None = None) -> dict:
 		self.create_refund(amount, payment_entry=payment_entry)
@@ -329,16 +395,17 @@ class GatewayPaymentRequestMixin:
 		try:
 			result = self.send_refund(settings, refund)
 		except Exception as error:
+			start_answer_transaction()
 			if is_refusal(settings, error):
 				if resend and not isinstance(error, GatewayRefundFailedError):
 					frappe.clear_last_message()
 					refund.hold_refused_resend(str(error))
 					return None
-				refund.mark_failed(str(error))
-				return error
+				return error if refund.mark_failed(str(error), getattr(error, "refund_id", None)) else None
 			frappe.clear_last_message()
 			frappe.log_error(title=_("No answer from {0} for refund {1}").format(self.gateway, refund.name))
 			return None
+		start_answer_transaction()
 		refund.apply_gateway_result(result)
 		return None
 
@@ -377,36 +444,52 @@ class GatewayPaymentRequestMixin:
 		settings = settings or self.get_gateway_settings()
 		if not settings.idempotent_refunds:
 			return
-		# An error marks a refund held after a refused resend.
-		for name in self.get_unanswered_refunds(error=["is", "not set"]):
-			if self.dispatch_refund(settings, frappe.get_doc(self.doctypes.refund, name), resend=True):
-				# The refund is now Failed with its reason; the others still have to be sent.
-				frappe.clear_last_message()
-
-	def get_unanswered_refunds(self, **filters) -> list[str]:
-		return frappe.get_all(
+		for name in frappe.get_all(
 			self.doctypes.refund,
 			filters={
 				"payment_request": self.name,
 				"refund_id": ["is", "not set"],
 				"status": "Pending",
-				**filters,
+				# Held after a refused resend: it waits for a person.
+				"error": ["is", "not set"],
 			},
 			pluck="name",
-		)
+		):
+			if self.dispatch_refund(settings, frappe.get_doc(self.doctypes.refund, name), resend=True):
+				# The refund is now Failed with its reason; the others still have to be sent.
+				frappe.clear_last_message()
 
 	def record_unknown_refunds(self, settings):
-		# One of our refunds still waiting for its id may be among them; recording it now would count it twice.
-		if self.get_unanswered_refunds():
+		results = [
+			RefundResult.model_validate(result) for result in settings.list_refunds(self.order_ref) or []
+		]
+		if not results:
 			return
-
-		known = set(frappe.get_all(self.doctypes.refund, {"payment_request": self.name}, pluck="refund_id"))
-		for result in settings.list_refunds(self.order_ref) or []:
-			result = RefundResult.model_validate(result)
-			if result.refund_id and result.refund_id not in known:
+		# Under the lock, so a refund webhook recording the same refund meanwhile is seen here.
+		self.lock_row()
+		# One of our refunds still waiting for its id may be among them; recording it now would count it twice.
+		if self.has_unanswered_refunds():
+			return
+		for result in results:
+			if result.refund_id and not self.find_refund(result.refund_id):
 				self.record_external_refund(result.refund_id, result.amount).apply_gateway_status(
 					result.status
 				)
+
+	def find_refund(self, refund_id: str):
+		"""Locking reads, so a refund another worker recorded after this transaction's snapshot is found."""
+		name = frappe.db.get_value(self.doctypes.refund, {"refund_id": refund_id}, "name", for_update=True)
+		return frappe.get_doc(self.doctypes.refund, name, for_update=True) if name else None
+
+	def has_unanswered_refunds(self) -> bool:
+		return bool(
+			frappe.db.get_value(
+				self.doctypes.refund,
+				{"payment_request": self.name, "refund_id": ["is", "not set"], "status": "Pending"},
+				"name",
+				for_update=True,
+			)
+		)
 
 	def record_external_refund(self, refund_id: str, amount: float):
 		return frappe.get_doc(
@@ -420,9 +503,12 @@ class GatewayPaymentRequestMixin:
 
 	def get_refund_for_payment_entry(self, payment_entry: str):
 		name = frappe.db.get_value(
-			self.doctypes.refund, {"payment_entry": payment_entry, "status": ["!=", "Failed"]}, "name"
+			self.doctypes.refund,
+			{"payment_entry": payment_entry, "status": ["!=", "Failed"]},
+			"name",
+			for_update=True,
 		)
-		return frappe.get_doc(self.doctypes.refund, name) if name else None
+		return frappe.get_doc(self.doctypes.refund, name, for_update=True) if name else None
 
 	def add_processed_refund(self, refund):
 		self.lock_row()
@@ -472,6 +558,15 @@ class GatewayPaymentRequestMixin:
 		self.set_status_details(details)
 		self.save(ignore_permissions=True)
 		return True
+
+
+def start_answer_transaction():
+	"""Apply the gateway's answer in a transaction whose first read is its lock.
+
+	Under MariaDB's snapshot isolation, locking a row another worker changed after an earlier read fails,
+	and the answer would be lost. A no-op inside `without_commits()`, where the webhook job retries instead.
+	"""
+	frappe.db.commit()  # nosemgrep: frappe-manual-commit
 
 
 def is_refusal(settings, error: Exception) -> bool:

@@ -22,6 +22,28 @@ Every gateway extends `bwh_payments_core.contract.PaymentGatewayBase`. These cla
 
 A paid webhook event for a request that is Not Paid, Cancelled or Expired calls `record_late_payment` when `verify_late_payment` is set. When the gateway confirms the payment, the engine stores the receipt, writes an Error Log, and runs `on_late_payment(payment_request)` on the reference document. The status does not change, and the webhook's Integration Request becomes Failed.
 
+### Embedded checkout
+
+A gateway with `supports_embedded_checkout` (Razorpay) can take the payment on the host's own page. The host's Gateway Payment Request needs the fields `checkout` ("Redirect" or "Embedded") and `checkout_options` (JSON). With `checkout` "Embedded", the request opens no redirect:
+
+- `get_embedded_checkout()` gives the page an `EmbeddedCheckout` (`session_id`, `script_url`, `options`).
+- `confirm_embedded_payment(payload)` checks what the script handed the page, applies the status, and returns it.
+
+With any other gateway, the request falls back to a redirect and `checkout` becomes "Redirect".
+
+### Optional request fields
+
+The engine uses these fields of the host's Gateway Payment Request only when the doctype has them:
+
+| Field | Use |
+|---|---|
+| `checkout`, `checkout_options` | Embedded checkout. |
+| `description` | Shown at the checkout by gateways that can. |
+| `payment_method` | How the payment was made, such as `upi` or `card_credit`. Only Razorpay reports it. |
+| `status_reason_code`, `status_reason` | Why a payment did not complete. |
+
+A payment event with `sync_status` also calls `update_pending_refunds()`, so a refund made on the gateway's dashboard is recorded.
+
 ### M-Pesa result codes
 
 `bwh_payments_core.connectors.mpesa.results.get_mpesa_result(result_code, result_desc, *, is_callback)` returns `MpesaResult(status, reason_code, is_terminal, gateway_code, gateway_message)`. Codes are compared as text. `gateway_message` is Daraja's `ResultDesc`, cut to 255 characters. `MPESA_NO_DEBIT_REASONS` holds the reasons where Daraja confirms that no money left the shopper's account.

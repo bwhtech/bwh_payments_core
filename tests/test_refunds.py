@@ -47,7 +47,7 @@ def refunds(monkeypatch):
 	StubRazorpayClient.reset()
 	get_doc = frappe.get_doc
 
-	def get_refund_or_doc(doctype, name=None):
+	def get_refund_or_doc(doctype, name=None, for_update=False):
 		if isinstance(doctype, dict) and doctype["doctype"] == FakeRefund.doctype:
 			return FakeRefund(doctype)
 		return FakeRefund.table[name] if doctype == FakeRefund.doctype else get_doc(doctype, name)
@@ -62,7 +62,15 @@ def refunds(monkeypatch):
 	monkeypatch.setattr(
 		type(frappe.db),
 		"get_value",
-		lambda self, doctype, filters, field: next(iter(get_all(doctype, filters, field)), None),
+		lambda self, doctype, filters, field, for_update=False: next(
+			iter(get_all(doctype, filters, field)), None
+		),
+		raising=False,
+	)
+	monkeypatch.setattr(
+		type(frappe.db),
+		"get_values",
+		lambda self, doctype, filters, field, for_update=False, pluck=False: get_all(doctype, filters, field),
 		raising=False,
 	)
 	return FakeRefund.table

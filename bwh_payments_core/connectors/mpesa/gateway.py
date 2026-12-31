@@ -159,6 +159,7 @@ class MpesaGateway(PaymentGatewayBase):
 		reference: str | None = None,
 		customer: dict | None = None,
 		return_url: str | None = None,
+		description: str | None = None,
 	) -> CheckoutSession:
 		validate_transaction_currency(currency)
 		validate_mpesa_currency(currency)

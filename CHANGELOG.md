@@ -11,6 +11,14 @@
 - A refund refused when it is sent again (for example a 401 after the API keys changed) stays Pending with its `error` set and is not sent again, because the first send may have worked. `GatewayRefundFailedError` still fails it.
 - Razorpay calls time out after 30 seconds and raise `GatewayUnavailableError` when Razorpay does not answer.
 - Webhook jobs do not commit while they apply an event, so the row locks hold until the end.
+- The payment request row is always locked before the refund row, and pending refunds are read with a locking read. Two workers cannot settle the same refund twice.
+
+### Checkout
+
+- Add embedded checkout for Razorpay: `EmbeddedCheckout`, `create_embedded_session`, `verify_embedded_payment`, and `confirm_embedded_payment`. It needs two new fields on the host's doctype (see the README).
+- `create_session` of every gateway takes `description`. The engine passes it only when it is set.
+- Add `get_payment_method`. The engine stores it when the host's doctype has `payment_method`.
+- A webhook job that hits a database deadlock runs again. Before, the job failed, because the deadlock had already removed the savepoint it rolled back to.
 
 ## 0.2.1
 
