@@ -3,8 +3,11 @@ from abc import ABC, abstractmethod
 from bwh_payments_core.models import (
 	CheckoutSession,
 	EmbeddedCheckout,
+	LinkedAccountDetails,
+	LinkedAccountState,
 	PaymentResult,
 	RefundResult,
+	SplitTransfer,
 	WebhookEvent,
 )
 
@@ -66,7 +69,9 @@ class PaymentGatewayBase(ABC):
 
 	@abstractmethod
 	def refund_payment(self, session_id: str, amount: float, currency: str | None = None) -> RefundResult:
-		"""See `idempotent_refunds` for the two extra keywords."""
+		"""See `idempotent_refunds` for the two extra keywords. A gateway with `split_currencies` also takes
+		`split_refunds` (`list[SplitRefund]`), passed only for a payment with splits.
+		"""
 
 	@abstractmethod
 	def handle_webhook(self, payload: bytes, headers: dict) -> WebhookEvent | None:
@@ -111,6 +116,26 @@ class PaymentGatewayBase(ABC):
 
 	def get_payment_method(self, session_id: str, transaction_ref: str | None = None) -> str | None:
 		"""How the settled payment was made, such as `upi` or `card_credit`, or None when it cannot say."""
+		return None
+
+	def split_currencies(self) -> tuple[str, ...]:
+		"""Currencies this gateway can split a payment in. Empty means no split support."""
+		return ()
+
+	def get_split_transfers(self, request) -> list[SplitTransfer]:
+		"""The gateway's view of the request's splits."""
+		return []
+
+	def release_split(self, request, split) -> SplitTransfer:
+		"""Pay out a Held split once its hold ends."""
+		raise NotImplementedError
+
+	def submit_linked_account(self, account, details: LinkedAccountDetails) -> None:
+		"""Create or update the payee at the gateway, committing each id it returns at once."""
+		raise NotImplementedError
+
+	def get_linked_account_state(self, account) -> LinkedAccountState | None:
+		"""The payee's onboarding state, or None when the gateway cannot say, so the status stays."""
 		return None
 
 	def get_gateway_name(self) -> str:
