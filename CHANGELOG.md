@@ -16,9 +16,14 @@
 ### Checkout
 
 - Add embedded checkout for Razorpay: `EmbeddedCheckout`, `create_embedded_session`, `verify_embedded_payment`, and `confirm_embedded_payment`. It needs two new fields on the host's doctype (see the README).
+- Add PayU. The host whitelists its two checkout endpoints.
 - `create_session` of every gateway takes `description`. The engine passes it only when it is set.
 - Add `get_payment_method`. The engine stores it when the host's doctype has `payment_method`.
 - A webhook job that hits a database deadlock runs again. Before, the job failed, because the deadlock had already removed the savepoint it rolled back to.
+
+### Split payments
+
+- Add `SplitPaymentRequestMixin` and `GatewayLinkedAccountMixin`, for hosts that pay part of a payment to other merchants. PayU supports it. A host that does not use them does not change.
 
 ## 0.2.1
 

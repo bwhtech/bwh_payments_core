@@ -1,4 +1,7 @@
-from pydantic import BaseModel, ConfigDict, model_validator
+from enum import StrEnum
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class GatewayResult(BaseModel):
@@ -68,3 +71,61 @@ class WebhookEvent(GatewayResult):
 		if not (self.session_id or self.refund_id):
 			raise ValueError("A webhook event needs a session_id or a refund_id")
 		return self
+
+
+class SplitTransfer(GatewayResult):
+	"""What the gateway reports for one split."""
+
+	# Gateway Payment Split row name.
+	split: str
+	status: Literal["Pending", "Held", "Settled", "Failed"]
+	gateway_status: str | None = None
+
+
+class BusinessType(StrEnum):
+	INDIVIDUAL = "individual"
+	PROPRIETORSHIP = "proprietorship"
+	PARTNERSHIP = "partnership"
+	LLP = "llp"
+	PRIVATE_LIMITED = "private_limited"
+	PUBLIC_LIMITED = "public_limited"
+	TRUST = "trust"
+	SOCIETY = "society"
+	NGO = "ngo"
+	EDUCATION = "educational_institutes"
+
+
+class Address(BaseModel):
+	line1: str
+	line2: str | None = None
+	city: str
+	state: str
+	postal_code: str
+	country: str = "IN"
+
+
+class LinkedAccountDetails(BaseModel):
+	"""Payee onboarding payload. Passed to the gateway, never stored or logged."""
+
+	model_config = ConfigDict(extra="forbid")
+
+	business_type: BusinessType
+	legal_name: str
+	contact_name: str
+	email: str
+	phone: str
+	pan: str
+	gstin: str | None = None
+	address: Address
+	bank_account_number: str
+	ifsc_code: str
+	beneficiary_name: str
+	terms_accepted: Literal[True]
+
+
+class LinkedAccountState(GatewayResult):
+	status: Literal["Pending", "Active", "Needs Clarification", "Suspended"]
+	gateway_status: str | None = None
+	# The payee's id at the gateway, once it assigns one.
+	account_id: str | None = None
+	requirements: list[dict[str, Any]] = Field(default_factory=list)

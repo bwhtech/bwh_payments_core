@@ -1,6 +1,6 @@
 # bwh_payments_core
 
-Payment gateway connectors (Stripe, Razorpay, Telr, Tabby, M-Pesa) and the payment engine for Frappe apps, as a plain Python package. A host app keeps the doctypes and whitelisted endpoints; this package holds the gateway code they call. It is not a Frappe app and is never installed on a site. Install it from PyPI: `pip install bwh-payments-core`.
+Payment gateway connectors (Stripe, Razorpay, PayU, Telr, Tabby, M-Pesa) and the payment engine for Frappe apps, as a plain Python package. A host app keeps the doctypes and whitelisted endpoints; this package holds the gateway code they call. It is not a Frappe app and is never installed on a site. Install it from PyPI: `pip install bwh-payments-core`.
 
 ## Public contract
 
@@ -16,7 +16,7 @@ Every gateway extends `bwh_payments_core.contract.PaymentGatewayBase`. These cla
 | `receipt_label` | `None` | `"M-Pesa receipt"` | The name of `gateway_transaction_ref` for shoppers. With `None`, do not show the reference. |
 | `verify_late_payment` | `False` | `True` | A status query never captures money. The engine can check a paid event that arrives after the request closed. |
 
-`idempotent_refunds` (default `False`, `True` for Razorpay) means that the gateway accepts a key for each refund. The engine then keeps a refund without an answer Pending and sends it again with the same key, from `sync_refunds` or the refund webhook. `GatewayRefusedError` on the first send fails the refund. If the gateway refuses a resend, the first send may still have worked: the refund stays Pending with its `error` set, and the engine does not send it again. Check it on the gateway's dashboard. `GatewayRefundFailedError` (the gateway has the refund and it failed) always fails it. Run `update_pending_refunds()` on a schedule for requests with a Pending refund: a refund request that never reached the gateway sends no webhook.
+`idempotent_refunds` (default `False`, `True` for Razorpay and PayU) means that the gateway accepts a key for each refund. The engine then keeps a refund without an answer Pending and sends it again with the same key, from `sync_refunds` or the refund webhook. `GatewayRefusedError` on the first send fails the refund. If the gateway refuses a resend, the first send may still have worked: the refund stays Pending with its `error` set, and the engine does not send it again. Check it on the gateway's dashboard. `GatewayRefundFailedError` (the gateway has the refund and it failed) always fails it. Run `update_pending_refunds()` on a schedule for requests with a Pending refund: a refund request that never reached the gateway sends no webhook.
 
 `get_payment_result(session_id)` returns a `PaymentResult` (`status`, `reason_code`, `gateway_code`, `gateway_message`, `transaction_ref`). The default calls `get_payment_status` and sets only `status`. `sync_status` uses it. When the host's Gateway Payment Request has the fields `status_reason_code` and `status_reason`, the engine writes the reason to them and clears them when the request becomes Paid. `status_reason` holds the gateway's own text: do not show it to shoppers.
 
@@ -30,6 +30,31 @@ A gateway with `supports_embedded_checkout` (Razorpay) can take the payment on t
 - `confirm_embedded_payment(payload)` checks what the script handed the page, applies the status, and returns it.
 
 With any other gateway, the request falls back to a redirect and `checkout` becomes "Redirect".
+
+### PayU
+
+PayU's checkout is a form that the browser posts, so the host serves two guest endpoints. Set `checkout_endpoint` on the PayU settings controller to the module that holds them, as `/api/method/<path>`, and whitelist these functions of `bwh_payments_core.connectors.payu.gateway` there, each with a rate limit:
+
+- `start_checkout(request)`: GET.
+- `return_from_payu(request, outcome)`: GET and POST.
+
+### Split payments
+
+A split payment pays part of the money to other merchants (payees) and keeps the rest for the platform. Only PayU supports it, in INR, with `enable_splits` on.
+
+A host that offers splits:
+
+1. Lists `SplitPaymentRequestMixin` **before** `Document`: `class GatewayPaymentRequest(SplitPaymentRequestMixin, Document)`. The other order raises `TypeError`, because a stale save could then undo a split that was already paid out.
+2. Adds a `splits` table to Gateway Payment Request. Its rows (`Doctypes.payment_split`) have `linked_account`, `account_id` (fetched from the linked account), `amount`, `hold_days`, `hold_until`, `transfer_id`, `status`, and `gateway_status`.
+3. Adds a `split_refunds` field to Gateway Refund.
+4. Adds a doctype for payees (`Doctypes.linked_account`) that uses `GatewayLinkedAccountMixin`.
+5. Runs `engine.splits.sync_splits()` and `engine.linked_account.sync_linked_accounts()` every hour.
+
+`submit_linked_account(gateway, ref_doctype, ref_docname, details)` onboards a payee. The details, which include the PAN and the bank account, go only to the gateway. They are not stored or logged.
+
+A split is Pending until the gateway confirms it, Held until `hold_until`, and then Settled. A payment with a Settled split cannot be refunded: `create_refund` raises `SplitAlreadySettledError`. The engine emails the System Managers when a split fails, waits for an inactive payee, or needs a person to check it.
+
+These locks use MariaDB named locks, so splits do not work on PostgreSQL.
 
 ### Optional request fields
 

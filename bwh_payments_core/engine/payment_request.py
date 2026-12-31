@@ -372,6 +372,7 @@ class GatewayPaymentRequestMixin:
 
 		# Read first: an error past the commit below leaves the refund Pending.
 		settings = self.get_gateway_settings()
+		refund_values = self.get_refund_values(amount)
 		refund = frappe.get_doc(
 			{
 				"doctype": self.doctypes.refund,
@@ -379,6 +380,7 @@ class GatewayPaymentRequestMixin:
 				"amount": amount,
 				"reference": reference,
 				"payment_entry": payment_entry,
+				**refund_values,
 			}
 		).insert(ignore_permissions=True)
 		# Commit before the slow gateway call (drops the lock); the Pending refund now holds its amount.
@@ -399,7 +401,7 @@ class GatewayPaymentRequestMixin:
 			if is_refusal(settings, error):
 				if resend and not isinstance(error, GatewayRefundFailedError):
 					frappe.clear_last_message()
-					refund.hold_refused_resend(str(error))
+					self.hold_refused_resend(refund, error)
 					return None
 				return error if refund.mark_failed(str(error), getattr(error, "refund_id", None)) else None
 			frappe.clear_last_message()
@@ -409,15 +411,27 @@ class GatewayPaymentRequestMixin:
 		refund.apply_gateway_result(result)
 		return None
 
+	def get_refund_values(self, amount: float) -> dict:
+		"""Extra fields a new refund is stored with."""
+		return {}
+
+	def hold_refused_resend(self, refund, error: Exception):
+		refund.hold_refused_resend(str(error))
+
 	def send_refund(self, settings, refund) -> RefundResult:
-		# Passed only to gateways that opt in, so the others keep their signature.
-		keywords = (
-			{"idempotency_key": refund.name, "transaction_ref": self.gateway_transaction_ref}
-			if settings.idempotent_refunds
-			else {}
+		result = settings.refund_payment(
+			self.order_ref,
+			flt(refund.amount),
+			self.currency_code,
+			**self.get_refund_arguments(settings, refund),
 		)
-		result = settings.refund_payment(self.order_ref, flt(refund.amount), self.currency_code, **keywords)
 		return RefundResult.model_validate(result or {})
+
+	def get_refund_arguments(self, settings, refund) -> dict:
+		# Passed only to gateways that opt in, so the others keep their signature.
+		if not settings.idempotent_refunds:
+			return {}
+		return {"idempotency_key": refund.name, "transaction_ref": self.gateway_transaction_ref}
 
 	def sync_refunds(self):
 		# Not check_permission: it is skipped when an earlier save set flags.ignore_permissions.

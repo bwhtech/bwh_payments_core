@@ -60,3 +60,7 @@ def get_datetime(value):
 
 def time_diff_in_seconds(later, earlier):
 	return (get_datetime(later) - get_datetime(earlier)).total_seconds()
+
+
+def add_to_date(date, **interval):
+	return get_datetime(date) + datetime.timedelta(**interval)
