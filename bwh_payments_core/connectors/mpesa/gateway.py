@@ -36,6 +36,8 @@ PHONE_INPUT_LIMIT = 20
 ACCOUNT_REFERENCE_LIMIT = 12
 TRANSACTION_DESC_LIMIT = 13
 SANDBOX_SHORTCODE = "174379"
+# The value Daraja documents for a reversal.
+REVERSAL_RECEIVER_TYPE = "11"
 DIGITS = re.compile(r"[0-9]+")
 PASSKEY_SHAPE = re.compile(r"[0-9a-fA-F]{64}")
 BASE64_TEXT = re.compile(r"[A-Za-z0-9+/]+={1,2}")
@@ -68,6 +70,9 @@ class MpesaGateway(PaymentGatewayBase):
 		"callback_url",
 		"success_url",
 	)
+	# Both are needed for refunds. Without them a refund is made in the M-Pesa portal.
+	optional_credential_fields = ("initiator_name", "security_credential")
+	refund_needs_request = True
 	logo_file = "mpesa.svg"
 	description = "Mobile money STK Push. Kenya."
 	docs_url = "https://developer.safaricom.co.ke/"
@@ -232,6 +237,9 @@ class MpesaGateway(PaymentGatewayBase):
 
 		if not isinstance(body, dict):
 			return None
+		result = body.get("Result")
+		if isinstance(result, dict) and result.get("ConversationID"):
+			return read_reversal_result(result, reference)
 		envelope = body.get("Body")
 		stk_callback = envelope.get("stkCallback") if isinstance(envelope, dict) else None
 		if not isinstance(stk_callback, dict):
@@ -265,13 +273,65 @@ class MpesaGateway(PaymentGatewayBase):
 		# Daraja callbacks are unsigned, so sync_status verifies settlement directly with Safaricom.
 		return WebhookEvent(**event, sync_status=True, transaction_ref=str(receipt) if receipt else None)
 
-	def refund_payment(self, session_id: str, amount: float, currency: str | None = None) -> RefundResult:
-		frappe.throw(
-			_(
-				"M-Pesa does not support automatic refunds from here. Reverse the transaction from the"
-				" M-Pesa portal and record the refund manually."
+	def refund_payment(
+		self, session_id: str, amount: float, currency: str | None = None, *, request=None
+	) -> RefundResult:
+		"""Queue a reversal of the whole payment. Only the result callback settles it.
+
+		Daraja has no status call for a reversal, so when the result never arrives the refund stays Pending and
+		keeps its amount reserved. Check it in the M-PESA Org Portal, then settle it with
+		`apply_gateway_status("processed")` (or `"failed"`) on the refund.
+		"""
+		credentials = self.get_reversal_credentials()
+		if not (credentials and request):
+			frappe.throw(
+				_(
+					"M-Pesa does not support automatic refunds from here. Reverse the transaction from the"
+					" M-Pesa portal and record the refund manually."
+				)
 			)
+		# Only the paid callback names the receipt; Daraja cannot be asked for it later.
+		if not request.gateway_transaction_ref:
+			frappe.throw(
+				_(
+					"M-Pesa never sent the receipt number for this payment, so it cannot be reversed here."
+					" Reverse it from the M-PESA Org Portal."
+				)
+			)
+		if flt(amount, 2) != flt(request.amount, 2):
+			frappe.throw(
+				_("M-Pesa can only refund the whole payment of {0} KES, not {1}").format(
+					flt(request.amount, 2), flt(amount, 2)
+				)
+			)
+		# Without it the result callback is refused, and the refund could never settle.
+		if not self.get_password("webhook_secret", raise_exception=False):
+			frappe.throw(_("Webhook secret is not configured in M-Pesa Gateway Settings"))
+
+		callback_url = self.build_callback_url(request.name)
+		reversal = self.get_client().reverse_transaction(
+			{
+				**credentials,
+				"CommandID": "TransactionReversal",
+				"TransactionID": request.gateway_transaction_ref,
+				"Amount": format_mpesa_amount(amount),
+				"ReceiverParty": self.get_business_shortcode(),
+				# The misspelt key is Daraja's own.
+				"RecieverIdentifierType": REVERSAL_RECEIVER_TYPE,
+				"ResultURL": callback_url,
+				"QueueTimeOutURL": callback_url,
+				"Remarks": "Refund",
+				"Occasion": session_id,
+			}
 		)
+		return RefundResult(refund_id=reversal.conversation_id, status="pending", amount=flt(amount))
+
+	def get_reversal_credentials(self) -> dict | None:
+		initiator = cstr(getattr(self, "initiator_name", None)).strip()
+		security_credential = initiator and self.get_password("security_credential", raise_exception=False)
+		if not security_credential:
+			return None
+		return {"Initiator": initiator, "SecurityCredential": security_credential.strip()}
 
 	def supported_currencies(self) -> tuple[str, ...]:
 		return MPESA_SUPPORTED_CURRENCIES
@@ -465,6 +525,19 @@ def get_callback_item(stk_callback: dict, name: str):
 		if isinstance(item, dict) and item.get("Name") == name:
 			return item.get("Value")
 	return None
+
+
+def read_reversal_result(result: dict, reference: str) -> WebhookEvent:
+	result_code = cstr(result.get("ResultCode")).strip()
+	if not result_code:
+		frappe.throw(_("M-Pesa callback carried no ResultCode"))
+
+	return WebhookEvent(
+		refund_id=result["ConversationID"],
+		status="processed" if result_code == "0" else "failed",
+		event_id=result["ConversationID"],
+		reference=reference,
+	)
 
 
 def get_webhook_event_id(checkout_request_id: str, result_code: int | str) -> str:

@@ -31,7 +31,11 @@ from bwh_payments_core.connectors.mpesa.gateway import (
 	sign_callback_token,
 )
 from bwh_payments_core.connectors.mpesa.live import LiveMpesaClient
-from bwh_payments_core.connectors.mpesa.stub import StubMpesaClient, build_stk_callback
+from bwh_payments_core.connectors.mpesa.stub import (
+	StubMpesaClient,
+	build_reversal_result,
+	build_stk_callback,
+)
 from bwh_payments_core.contract import PaymentGatewayBase
 from bwh_payments_core.engine import webhook
 from bwh_payments_core.models import WebhookEvent
@@ -378,6 +382,49 @@ class TestMpesaGateway(unittest.TestCase):
 			self.settings.refund_payment("ws_CO_123", 100, "KES")
 
 		self.assertIn("automatic refunds", str(raised.exception))
+
+	def enable_reversals(self):
+		self.settings.update({"initiator_name": "shop_api", "security_credential": "encrypted"})
+		return frappe._dict(name="GPR-1", amount=100.5, gateway_transaction_ref="LGR7OWQX0R")
+
+	def test_a_refund_reverses_the_whole_payment_and_waits_for_the_result(self):
+		request = self.enable_reversals()
+
+		result = self.settings.refund_payment("ws_CO_123", 100.5, "KES", request=request)
+
+		[reversal] = StubMpesaClient.created_reversals
+		self.assertEqual(result.status, "pending")
+		self.assertEqual(reversal["TransactionID"], "LGR7OWQX0R")
+		# What the shopper was charged: M-Pesa takes whole shillings, rounded up.
+		self.assertEqual(reversal["Amount"], 101)
+		self.assertIn("token=", reversal["ResultURL"])
+		self.assertNotIn(WEBHOOK_SECRET, reversal["ResultURL"])
+
+	def test_a_reversal_daraja_cannot_make_is_refused_here(self):
+		request = self.enable_reversals()
+		for amount, receipt in [(50, "LGR7OWQX0R"), (100.5, None)]:
+			request.gateway_transaction_ref = receipt
+			with self.subTest(amount=amount, receipt=receipt), self.assertRaises(frappe.ValidationError):
+				self.settings.refund_payment("ws_CO_123", amount, "KES", request=request)
+
+		request.gateway_transaction_ref = "LGR7OWQX0R"
+		self.settings.update({"webhook_secret": None})
+		with self.assertRaises(frappe.ValidationError):
+			self.settings.refund_payment("ws_CO_123", 100.5, "KES", request=request)
+		self.assertEqual(StubMpesaClient.created_reversals, [])
+
+	def test_a_reversal_result_settles_the_refund_it_names(self):
+		token = sign_callback_token(WEBHOOK_SECRET, "GPR-1")
+		for result_code, status in [(0, "processed"), (2001, "failed")]:
+			with self.subTest(result_code=result_code):
+				event = self.deliver_callback(
+					build_reversal_result("AG_1", result_code), token=token, reference="GPR-1"
+				)
+				self.assertEqual((event.refund_id, event.status, event.reference), ("AG_1", status, "GPR-1"))
+
+		without_code = json.dumps({"Result": {"ConversationID": "AG_1"}}).encode()
+		with self.assertRaises(frappe.ValidationError):
+			self.deliver_callback(without_code, token=token, reference="GPR-1")
 
 
 class TestLiveMpesaClient(unittest.TestCase):
@@ -1014,3 +1061,19 @@ class TestMpesaTokenCache(unittest.TestCase):
 		self.assertTrue(key.startswith("bwh_payments:mpesa_token:sandbox:"))
 		self.assertNotEqual(key, LiveMpesaClient("key", "secret2").token_cache_key)
 		self.assertNotEqual(key, LiveMpesaClient("key", "secret", test_mode=False).token_cache_key)
+
+
+def test_a_reversal_result_finds_its_request_before_the_refund_id_is_saved(monkeypatch):
+	rows = {("Gateway Payment Request", "GPR-1"): "GPR-1"}
+	monkeypatch.setattr(
+		type(frappe.db),
+		"get_value",
+		lambda self, doctype, filters, field: (
+			rows.get((doctype, filters)) if isinstance(filters, str) else None
+		),
+		raising=False,
+	)
+
+	assert webhook.find_payment_request(WebhookEvent(refund_id="AG_1", status="processed")) is None
+	event = WebhookEvent(refund_id="AG_1", status="processed", reference="GPR-1")
+	assert webhook.find_payment_request(event) == "GPR-1"

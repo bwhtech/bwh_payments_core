@@ -429,9 +429,12 @@ class GatewayPaymentRequestMixin:
 
 	def get_refund_arguments(self, settings, refund) -> dict:
 		# Passed only to gateways that opt in, so the others keep their signature.
-		if not settings.idempotent_refunds:
-			return {}
-		return {"idempotency_key": refund.name, "transaction_ref": self.gateway_transaction_ref}
+		arguments = {}
+		if settings.idempotent_refunds:
+			arguments = {"idempotency_key": refund.name, "transaction_ref": self.gateway_transaction_ref}
+		if settings.refund_needs_request:
+			arguments["request"] = self
+		return arguments
 
 	def sync_refunds(self):
 		# Not check_permission: it is skipped when an earlier save set flags.ignore_permissions.

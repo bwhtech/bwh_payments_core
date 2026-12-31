@@ -10,6 +10,7 @@ from frappe.utils.data import cint
 from bwh_payments_core.connectors import GatewayUnavailableError
 from bwh_payments_core.connectors.mpesa.base import (
 	BaseMpesaClient,
+	MpesaReversalResponse,
 	MpesaStkPushResponse,
 	MpesaStkQueryResponse,
 	throw_known_push_error,
@@ -23,6 +24,7 @@ SETTINGS_DOCTYPE = "Mpesa Gateway Settings"
 OAUTH_ENDPOINT = "/oauth/v1/generate?grant_type=client_credentials"
 STK_PUSH_ENDPOINT = "/mpesa/stkpush/v1/processrequest"
 STK_QUERY_ENDPOINT = "/mpesa/stkpushquery/v1/query"
+REVERSAL_ENDPOINT = "/mpesa/reversal/v1/request"
 
 # Daraja answers HTTP 500 with this code while the shopper has not yet responded to the STK prompt.
 STK_PROCESSING_ERROR_CODE = "500.001.1001"
@@ -78,6 +80,14 @@ class LiveMpesaClient(BaseMpesaClient):
 			result_code=response.get("ResultCode"),
 			result_desc=response.get("ResultDesc"),
 		)
+
+	def reverse_transaction(self, payload: dict) -> MpesaReversalResponse:
+		response = self.post("reversal", REVERSAL_ENDPOINT, payload)
+		if str(response.get("ResponseCode", "0")) != "0" or not response.get("ConversationID"):
+			message = response.get("ResponseDescription") or _("unknown error")
+			self.log_request("reversal", REVERSAL_ENDPOINT, error=message)
+			frappe.throw(_("M-Pesa rejected the request: {0}").format(message))
+		return MpesaReversalResponse(conversation_id=response["ConversationID"])
 
 	def get_access_token(self, refresh: bool = False) -> str:
 		if not refresh:

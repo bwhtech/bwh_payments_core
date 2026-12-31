@@ -6,6 +6,7 @@ from frappe import _
 
 from bwh_payments_core.connectors.mpesa.base import (
 	BaseMpesaClient,
+	MpesaReversalResponse,
 	MpesaStkPushResponse,
 	MpesaStkQueryResponse,
 	throw_known_push_error,
@@ -21,6 +22,7 @@ class StubMpesaClient(BaseMpesaClient):
 	requests: ClassVar[dict[str, MpesaStkQueryResponse]] = {}
 	created_requests: ClassVar[list[dict]] = []
 	queried_requests: ClassVar[list[dict]] = []
+	created_reversals: ClassVar[list[dict]] = []
 	token_requests: ClassVar[list[str]] = []
 	next_push_error: ClassVar[str | None] = None
 	accepted_credentials: ClassVar[set[tuple[str, str, bool]] | None] = None
@@ -30,6 +32,7 @@ class StubMpesaClient(BaseMpesaClient):
 		cls.requests = {}
 		cls.created_requests = []
 		cls.queried_requests = []
+		cls.created_reversals = []
 		cls.token_requests = []
 		cls.next_push_error = None
 		cls.accepted_credentials = None
@@ -109,6 +112,11 @@ class StubMpesaClient(BaseMpesaClient):
 			frappe.throw(_("M-Pesa rejected the request: {0}").format("checkout request not found"))
 		return self.requests[checkout_id].model_copy(deep=True)
 
+	def reverse_transaction(self, payload: dict) -> MpesaReversalResponse:
+		self.get_access_token()
+		self.created_reversals.append(payload)
+		return MpesaReversalResponse(conversation_id=f"AG_{frappe.generate_hash(length=16)}")
+
 
 def build_stk_callback(
 	checkout_request_id: str,
@@ -135,3 +143,18 @@ def build_stk_callback(
 			]
 		}
 	return json.dumps({"Body": {"stkCallback": callback}}).encode()
+
+
+def build_reversal_result(conversation_id: str, result_code: int = 0) -> bytes:
+	return json.dumps(
+		{
+			"Result": {
+				"ResultType": 0,
+				"ResultCode": result_code,
+				"ResultDesc": "The service request is processed successfully.",
+				"OriginatorConversationID": "10571-7910404-1",
+				"ConversationID": conversation_id,
+				"TransactionID": "SREV000001",
+			}
+		}
+	).encode()

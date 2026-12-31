@@ -13,10 +13,16 @@
 - Webhook jobs do not commit while they apply an event, so the row locks hold until the end.
 - The payment request row is always locked before the refund row, and pending refunds are read with a locking read. Two workers cannot settle the same refund twice.
 
+- M-Pesa can refund a whole payment through a reversal, when the host adds `initiator_name` and `security_credential`. Without them it does not change.
+- Add the gateway flag `refund_needs_request`: `refund_payment` then also takes `request`.
+- A refund event with a signed `reference` finds its request by it, even before the refund's id is saved.
+
 ### Checkout
 
 - Add embedded checkout for Razorpay: `EmbeddedCheckout`, `create_embedded_session`, `verify_embedded_payment`, and `confirm_embedded_payment`. It needs two new fields on the host's doctype (see the README).
 - Add PayU. The host whitelists its two checkout endpoints.
+- Add PayPal.
+- Add Braintree, as the optional extra `braintree`. The host whitelists its two checkout endpoints.
 - `create_session` of every gateway takes `description`. The engine passes it only when it is set.
 - Add `get_payment_method`. The engine stores it when the host's doctype has `payment_method`.
 - A webhook job that hits a database deadlock runs again. Before, the job failed, because the deadlock had already removed the savepoint it rolled back to.
