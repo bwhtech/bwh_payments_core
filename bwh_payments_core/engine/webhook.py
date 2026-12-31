@@ -6,7 +6,7 @@ from bwh_payments_core.connectors import GatewayUnavailableError, PaidNotConfirm
 from bwh_payments_core.engine import DEFAULT_DOCTYPES, Doctypes
 from bwh_payments_core.engine.payment_request import CLOSED_STATUSES
 from bwh_payments_core.models import PaymentResult, WebhookEvent
-from bwh_payments_core.utils import run_as_administrator
+from bwh_payments_core.utils import run_as_administrator, without_commits
 
 WEBHOOK_ACCEPTED = {"status": "ok"}
 WEBHOOK_SAVEPOINT = "bwh_payments_webhook"
@@ -116,8 +116,10 @@ def process_webhook(integration_request: str):
 
 	frappe.db.savepoint(WEBHOOK_SAVEPOINT)
 	try:
-		payment_request = frappe.get_doc(log.reference_doctype, log.reference_docname)
-		apply_event_as_administrator(payment_request, event)
+		# Live clients commit as they log each call, which would drop the savepoint and the row locks.
+		with without_commits():
+			payment_request = frappe.get_doc(log.reference_doctype, log.reference_docname)
+			apply_event_as_administrator(payment_request, event)
 	except (frappe.QueryDeadlockError, frappe.QueryTimeoutError) as error:
 		frappe.db.rollback(save_point=WEBHOOK_SAVEPOINT)
 		# Frappe's job runner retries only RetryBackgroundJobError, not the DB errors it wraps.
@@ -191,13 +193,12 @@ def apply_payment_event(payment_request, event: WebhookEvent):
 
 
 def apply_refund_event(payment_request, event: WebhookEvent):
+	# The event may be the answer one of our refunds never got; sending it again with its key recovers it.
+	payment_request.resend_unanswered_refunds()
 	refund_doctype = payment_request.doctypes.refund
 	if name := frappe.db.get_value(refund_doctype, {"refund_id": event.refund_id}, "name"):
 		refund = frappe.get_doc(refund_doctype, name)
-	elif frappe.db.exists(
-		refund_doctype,
-		{"payment_request": payment_request.name, "refund_id": ["is", "not set"], "status": "Pending"},
-	):
+	elif payment_request.get_unanswered_refunds():
 		# May be one of our refunds still awaiting its id; recording it as external would count it twice.
 		raise frappe.RetryBackgroundJobError
 	else:

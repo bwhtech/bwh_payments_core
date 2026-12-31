@@ -88,10 +88,12 @@ def get_doc(doctype, name=None):
 class FakeDatabase:
 	currencies: ClassVar[set[str]] = {"AED", "BHD", "EUR", "INR", "JPY", "KES", "KWD", "QAR", "SAR", "USD"}
 	commits = 0
+	_disable_transaction_control = 0
 	rollbacks: ClassVar[list] = []
 
 	def commit(self):
-		self.commits += 1
+		if not self._disable_transaction_control:
+			self.commits += 1
 
 	def savepoint(self, save_point):
 		pass

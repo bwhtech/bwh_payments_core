@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.0
+
+### Refunds
+
+- A Razorpay refund that gets no answer (timeout, dropped connection, 408, 409, 429, 5xx or an unreadable 2xx) stays Pending and keeps its amount reserved. Before, it became Failed, and a second try could send the money again. `create_refund` returns this Pending refund and writes an Error Log. It does not raise.
+- `sync_refunds` and the refund webhook send an unanswered refund again with the same `X-Refund-Idempotency` key (the Gateway Refund name). Hosts should run `update_pending_refunds` on a schedule, because a request that never reached Razorpay sends no webhook.
+- Add the gateway flag `idempotent_refunds`. `refund_payment` of such a gateway also takes `idempotency_key` and `transaction_ref`. Only Razorpay sets it. Other gateways do not change.
+- Add `GatewayRefusedError`. Only it fails a refund on a gateway with `idempotent_refunds`.
+- A refund refused when it is sent again (for example a 401 after the API keys changed) stays Pending with its `error` set and is not sent again, because the first send may have worked. `GatewayRefundFailedError` still fails it.
+- Razorpay calls time out after 30 seconds and raise `GatewayUnavailableError` when Razorpay does not answer.
+- Webhook jobs do not commit while they apply an event, so the row locks hold until the end.
+
 ## 0.2.1
 
 ### M-Pesa

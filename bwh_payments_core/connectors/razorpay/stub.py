@@ -6,6 +6,7 @@ from typing import ClassVar
 import frappe
 from frappe import _
 
+from bwh_payments_core.connectors import GatewayUnavailableError
 from bwh_payments_core.connectors.razorpay.base import (
 	BaseRazorpayClient,
 	RazorpayPayment,
@@ -21,7 +22,10 @@ class StubRazorpayClient(BaseRazorpayClient):
 	created_links: ClassVar[list[dict]] = []
 	created_refunds: ClassVar[list[dict]] = []
 	refunds: ClassVar[dict[str, RazorpayRefund]] = {}
+	refund_keys: ClassVar[dict[str, str]] = {}
 	next_refund_status: ClassVar[str] = "processed"
+	# Razorpay makes the next refund, but its answer is lost on the way back.
+	lose_next_refund_answer: ClassVar[bool] = False
 
 	@classmethod
 	def reset(cls):
@@ -29,7 +33,9 @@ class StubRazorpayClient(BaseRazorpayClient):
 		cls.created_links = []
 		cls.created_refunds = []
 		cls.refunds = {}
+		cls.refund_keys = {}
 		cls.next_refund_status = "processed"
+		cls.lose_next_refund_answer = False
 
 	@classmethod
 	def set_refund_status(cls, refund_id: str, status: str):
@@ -80,12 +86,24 @@ class StubRazorpayClient(BaseRazorpayClient):
 		self.set_status(link_id, "cancelled")
 		return self.get_payment_link(link_id)
 
-	def create_refund(self, payment_id: str, amount: int) -> RazorpayRefund:
+	def create_refund(
+		self, payment_id: str, amount: int, idempotency_key: str | None = None
+	) -> RazorpayRefund:
+		if idempotency_key in self.refund_keys:
+			return self.get_refund(self.refund_keys[idempotency_key])
+
 		self.created_refunds.append({"payment_id": payment_id, "amount": amount})
 		refund = RazorpayRefund(
 			id=f"rfnd_{frappe.generate_hash(length=12)}", status=self.next_refund_status, amount=amount
 		)
 		self.refunds[refund.id] = refund
+		if idempotency_key:
+			self.refund_keys[idempotency_key] = refund.id
+		if self.lose_next_refund_answer:
+			type(self).lose_next_refund_answer = False
+			frappe.throw(
+				_("Razorpay did not answer the request: {0}").format("timeout"), exc=GatewayUnavailableError
+			)
 		return refund.model_copy()
 
 	def get_refund(self, refund_id: str) -> RazorpayRefund:

@@ -52,6 +52,10 @@ class GatewayRefundMixin:
 		self.reload()
 
 	def apply_gateway_result(self, result: RefundResult):
+		self.lock_row()
+		# Another worker sent the same key and settled it first.
+		if self.status != "Pending":
+			return
 		self.refund_id = result.refund_id or self.refund_id
 		self.status = normalise_refund_status(result.status)
 		self.save(ignore_permissions=True)
@@ -70,7 +74,24 @@ class GatewayRefundMixin:
 		self.save(ignore_permissions=True)
 		return True
 
+	def hold_refused_resend(self, error: str):
+		"""The first send may have gone through, so the refund stays Pending for a person to check."""
+		self.lock_row()
+		if self.status != "Pending":
+			return
+		self.error = error
+		self.save(ignore_permissions=True)
+		frappe.log_error(
+			title=_("Refund {0} was refused when sent again").format(self.name),
+			message=error,
+			reference_doctype=self.doctype,
+			reference_name=self.name,
+		)
+
 	def mark_failed(self, error: str):
+		self.lock_row()
+		if self.status != "Pending":
+			return
 		self.status = "Failed"
 		self.error = error
 		self.save(ignore_permissions=True)
