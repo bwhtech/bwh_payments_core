@@ -82,10 +82,15 @@ class FakeSettings:
 		verify_late_payment: bool = False,
 		pending_timeout_seconds: int | None = None,
 	):
+		self.supports_embedded_checkout = False
+		self.idempotent_refunds = False
 		self.result = result or PaymentResult(status="Pending")
 		self.verify_late_payment = verify_late_payment
 		self.pending_timeout_seconds = pending_timeout_seconds
 		self.queries = 0
+
+	def list_refunds(self, session_id):
+		return None
 
 	def get_payment_result(self, session_id):
 		self.queries += 1

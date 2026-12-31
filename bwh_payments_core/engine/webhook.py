@@ -120,11 +120,14 @@ def process_webhook(integration_request: str):
 		with without_commits():
 			payment_request = frappe.get_doc(log.reference_doctype, log.reference_docname)
 			apply_event_as_administrator(payment_request, event)
-	except (frappe.QueryDeadlockError, frappe.QueryTimeoutError) as error:
+	except frappe.QueryDeadlockError as error:
+		# The database rolled the whole transaction back, savepoint included.
+		raise frappe.RetryBackgroundJobError from error
+	except frappe.QueryTimeoutError as error:
 		frappe.db.rollback(save_point=WEBHOOK_SAVEPOINT)
 		# Frappe's job runner retries only RetryBackgroundJobError, not the DB errors it wraps.
 		raise frappe.RetryBackgroundJobError from error
-	except GatewayUnavailableError as error:
+	except (GatewayUnavailableError, frappe.RetryBackgroundJobError) as error:
 		frappe.db.rollback(save_point=WEBHOOK_SAVEPOINT)
 		# Failed and committed first, so it stays retryable by hand once Frappe's own retries run out.
 		log.handle_failure({"error": repr(error)})
@@ -190,20 +193,20 @@ def apply_payment_event(payment_request, event: WebhookEvent):
 
 	if event.status == "Paid" and payment_request.status in CLOSED_STATUSES:
 		payment_request.record_late_payment(event.transaction_ref, retry_while_pending=True)
+	if event.sync_status:
+		# The event may be about a refund, including one made at the gateway itself.
+		payment_request.update_pending_refunds()
 
 
 def apply_refund_event(payment_request, event: WebhookEvent):
 	# The event may be the answer one of our refunds never got; sending it again with its key recovers it.
 	payment_request.resend_unanswered_refunds()
-	refund_doctype = payment_request.doctypes.refund
-	if name := frappe.db.get_value(refund_doctype, {"refund_id": event.refund_id}, "name"):
-		refund = frappe.get_doc(refund_doctype, name)
-	elif payment_request.get_unanswered_refunds():
+	payment_request.lock_row()
+	refund = payment_request.find_refund(event.refund_id)
+	if not refund and payment_request.has_unanswered_refunds():
 		# May be one of our refunds still awaiting its id; recording it as external would count it twice.
 		raise frappe.RetryBackgroundJobError
-	else:
-		refund = payment_request.record_external_refund(event.refund_id, event.refund_amount)
-
+	refund = refund or payment_request.record_external_refund(event.refund_id, event.refund_amount)
 	refund.apply_gateway_status(event.status, event.event_id)
 
 

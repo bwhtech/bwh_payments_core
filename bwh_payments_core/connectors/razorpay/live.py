@@ -8,6 +8,9 @@ from requests import RequestException
 from bwh_payments_core.connectors import GatewayRefusedError, GatewayUnavailableError
 from bwh_payments_core.connectors.razorpay.base import (
 	BaseRazorpayClient,
+	RazorpayOrder,
+	RazorpayPayment,
+	RazorpayPaymentDetails,
 	RazorpayPaymentLink,
 	RazorpayRefund,
 )
@@ -33,6 +36,19 @@ class LiveRazorpayClient(BaseRazorpayClient):
 
 	def cancel_payment_link(self, link_id: str) -> RazorpayPaymentLink:
 		return RazorpayPaymentLink.model_validate(self.post(f"/payment_links/{link_id}/cancel", {}))
+
+	def create_order(self, payload: dict) -> RazorpayOrder:
+		return RazorpayOrder.model_validate(self.post("/orders", payload))
+
+	def get_order(self, order_id: str) -> RazorpayOrder:
+		return RazorpayOrder.model_validate(self.get(f"/orders/{order_id}"))
+
+	def get_order_payments(self, order_id: str) -> list[RazorpayPayment]:
+		items = self.get(f"/orders/{order_id}/payments").get("items") or []
+		return [RazorpayPayment(payment_id=item["id"], status=item.get("status")) for item in items]
+
+	def get_payment(self, payment_id: str) -> RazorpayPaymentDetails:
+		return RazorpayPaymentDetails.model_validate(self.get(f"/payments/{payment_id}"))
 
 	def create_refund(
 		self, payment_id: str, amount: int, idempotency_key: str | None = None
@@ -99,7 +115,7 @@ def read_response(url: str, response) -> dict:
 	if error := response.get("error"):
 		log_request(url, error=error.get("description") or error.get("code"))
 		frappe.throw(
-			_("Razorpay rejected the request: {0}").format(error.get("description")), exc=GatewayRefusedError
+			_("Razorpay rejected the request: {0}").format(error.get("description")), GatewayRefusedError
 		)
 
 	log_request(url, output=summarise_razorpay_entity(response))

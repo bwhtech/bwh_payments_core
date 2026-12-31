@@ -53,6 +53,19 @@ def without_commits():
 		frappe.db._disable_transaction_control -= 1
 
 
+def reload_for_update(doc):
+	"""Lock the row and load what is committed now.
+
+	A plain reload keeps this transaction's REPEATABLE READ snapshot, which can predate the lock.
+	"""
+	for_update = doc.flags.for_update
+	doc.flags.for_update = True
+	try:
+		doc.reload()
+	finally:
+		doc.flags.for_update = for_update
+
+
 def is_local_path(url: str | None) -> bool:
 	# Browsers read //host and /\host as another site.
 	if not url or not url.startswith("/") or url.startswith(("//", "/\\")):

@@ -4,6 +4,7 @@ from frappe.utils.data import flt
 
 from bwh_payments_core.engine import DEFAULT_DOCTYPES, Doctypes
 from bwh_payments_core.models import RefundResult
+from bwh_payments_core.utils import reload_for_update
 
 REFUND_STATUS_MAP = {
 	"succeeded": "Processed",
@@ -46,10 +47,9 @@ class GatewayRefundMixin:
 		)
 
 	def lock_row(self):
-		frappe.db.get_value(self.doctype, self.name, "status", for_update=True)
-		# A plain reload reads this transaction's REPEATABLE READ snapshot, which can predate the lock.
-		self.flags.for_update = True
-		self.reload()
+		# The payment request first, as every refund path locks them, so two workers cannot deadlock.
+		frappe.db.get_value(self.doctypes.payment_request, self.payment_request, "name", for_update=True)
+		reload_for_update(self)
 
 	def apply_gateway_result(self, result: RefundResult):
 		self.lock_row()
@@ -88,10 +88,13 @@ class GatewayRefundMixin:
 			reference_name=self.name,
 		)
 
-	def mark_failed(self, error: str):
+	def mark_failed(self, error: str, refund_id: str | None = None) -> bool:
+		"""False when another worker settled the refund first; it keeps that outcome."""
 		self.lock_row()
 		if self.status != "Pending":
-			return
+			return False
+		self.refund_id = refund_id or self.refund_id
 		self.status = "Failed"
 		self.error = error
 		self.save(ignore_permissions=True)
+		return True

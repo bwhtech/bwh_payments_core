@@ -14,6 +14,15 @@ class CheckoutSession(GatewayResult):
 	failure_url: str | None = None
 
 
+class EmbeddedCheckout(GatewayResult):
+	"""A checkout the shopper completes on the caller's own page, through the gateway's browser script."""
+
+	session_id: str
+	script_url: str
+	# Handed to the script as they are.
+	options: dict
+
+
 class RefundResult(GatewayResult):
 	# All optional: read after money moved, so a thin result must not fail.
 	refund_id: str | None = None
