@@ -18,6 +18,8 @@ class PaymentGatewayBase(ABC):
 	label: str | None = None
 	# Fieldnames the host's Single must define; secrets among them are Password fields.
 	credential_fields: tuple[str, ...] = ()
+	# Fieldnames the host may leave out; the feature that needs them is then off.
+	optional_credential_fields: tuple[str, ...] = ()
 	logo: str | None = None
 	logo_dark: str | None = None
 	# SVG file names shipped with this package (see `bwh_payments_core.logos`); the host decides the served path.
@@ -43,6 +45,8 @@ class PaymentGatewayBase(ABC):
 	# refund: after any other error the gateway may have made it, so it stays Pending and is sent again.
 	# A refused resend is held as Pending; only `GatewayRefundFailedError` fails it.
 	idempotent_refunds: bool = False
+	# `refund_payment` also takes `request`, the Gateway Payment Request it refunds.
+	refund_needs_request: bool = False
 
 	@abstractmethod
 	def create_session(

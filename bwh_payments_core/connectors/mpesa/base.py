@@ -45,8 +45,12 @@ class MpesaStkQueryResponse(GatewayModel):
 	result_desc: str | None = None
 
 
+class MpesaReversalResponse(GatewayModel):
+	conversation_id: str
+
+
 class BaseMpesaClient(ABC):
-	"""Safaricom Daraja M-Pesa Express (STK Push) API. A rejected call raises `frappe.ValidationError`."""
+	"""Safaricom Daraja M-Pesa Express (STK Push) and Reversal APIs. A rejected call raises `frappe.ValidationError`."""
 
 	def __init__(
 		self, consumer_key: str | None = None, consumer_secret: str | None = None, test_mode: bool = True
@@ -68,6 +72,10 @@ class BaseMpesaClient(ABC):
 
 	@abstractmethod
 	def query_stk_push(self, payload: dict) -> MpesaStkQueryResponse: ...
+
+	@abstractmethod
+	def reverse_transaction(self, payload: dict) -> MpesaReversalResponse:
+		"""Queue a reversal. Its outcome arrives later, at the payload's ResultURL."""
 
 	def throw_credentials_error(self):
 		environment = _("the Daraja sandbox") if self.test_mode else _("Production")

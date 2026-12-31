@@ -95,6 +95,9 @@ def find_payment_request(event: WebhookEvent, doctypes: Doctypes = DEFAULT_DOCTY
 		return frappe.db.get_value(
 			doctypes.payment_request, {"gateway_transaction_ref": event.transaction_ref}, "name"
 		)
+	# Signed by us, so it finds the request even before the refund's id is saved.
+	if event.reference:
+		return frappe.db.get_value(doctypes.payment_request, event.reference, "name")
 	return None
 
 

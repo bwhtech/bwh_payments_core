@@ -1,6 +1,6 @@
 # bwh_payments_core
 
-Payment gateway connectors (Stripe, Razorpay, PayU, Telr, Tabby, M-Pesa) and the payment engine for Frappe apps, as a plain Python package. A host app keeps the doctypes and whitelisted endpoints; this package holds the gateway code they call. It is not a Frappe app and is never installed on a site. Install it from PyPI: `pip install bwh-payments-core`.
+Payment gateway connectors (Stripe, Razorpay, PayU, PayPal, Braintree, Telr, Tabby, M-Pesa) and the payment engine for Frappe apps, as a plain Python package. A host app keeps the doctypes and whitelisted endpoints; this package holds the gateway code they call. It is not a Frappe app and is never installed on a site. Install it from PyPI: `pip install bwh-payments-core`.
 
 ## Public contract
 
@@ -37,6 +37,15 @@ PayU's checkout is a form that the browser posts, so the host serves two guest e
 
 - `start_checkout(request)`: GET.
 - `return_from_payu(request, outcome)`: GET and POST.
+
+### Braintree
+
+Install the extra: `pip install "bwh-payments-core[braintree]"`. Braintree has no hosted payment page, so this package renders one. Set `checkout_endpoint` on the Braintree settings controller, as for PayU, and whitelist these functions of `bwh_payments_core.connectors.braintree.gateway` there for guests, each with a rate limit:
+
+- `start_checkout(session)`: GET.
+- `pay(session, nonce)`: POST. It charges the card, so use a strict limit.
+
+Call `validate_braintree_settings(enabled)` from the host's `validate`. The `merchant_accounts` table has one row per currency, with `currency` and `merchant_account_id`. A session is locked with a MariaDB named lock, so Braintree does not work on PostgreSQL.
 
 ### Split payments
 
@@ -96,6 +105,12 @@ A payment event with `sync_status` also calls `update_pending_refunds()`, so a r
 | still Pending 15 minutes after the request started | Expired | `unconfirmed` | no |
 
 A failure callback applies its status directly. A paid callback still asks Daraja first. While Daraja does not confirm it, the webhook job fails and runs again.
+
+### M-Pesa refunds
+
+M-Pesa refunds are off until the host's Single has the fields `initiator_name` and `security_credential` (Password) and both are filled in. They are listed in `optional_credential_fields`. A refund then reverses the whole payment. Daraja cannot reverse part of one, and it needs the receipt from the paid callback.
+
+The refund stays Pending until Safaricom posts the result to `callback_url`. Daraja has no status call for a reversal. When the result never arrives, check the reversal in the M-PESA Org Portal and settle the refund with `apply_gateway_status("processed")` or `apply_gateway_status("failed")`.
 
 ### M-Pesa helpers and errors
 

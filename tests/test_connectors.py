@@ -4,8 +4,14 @@ import inspect
 import pytest
 from gateways import make_gateway
 
+from bwh_payments_core.connectors.braintree.gateway import BraintreeGateway
+from bwh_payments_core.connectors.braintree.stub import StubBraintreeClient
 from bwh_payments_core.connectors.mpesa.gateway import MpesaGateway
 from bwh_payments_core.connectors.mpesa.stub import StubMpesaClient
+from bwh_payments_core.connectors.paypal.gateway import PayPalGateway
+from bwh_payments_core.connectors.paypal.stub import StubPayPalClient
+from bwh_payments_core.connectors.payu.gateway import PayUGateway
+from bwh_payments_core.connectors.payu.stub import StubPayUClient
 from bwh_payments_core.connectors.razorpay.gateway import RazorpayGateway
 from bwh_payments_core.connectors.razorpay.stub import StubRazorpayClient
 from bwh_payments_core.connectors.stripe.gateway import StripeGateway
@@ -22,6 +28,9 @@ GATEWAYS = {
 	TelrGateway: StubTelrClient,
 	TabbyGateway: StubTabbyClient,
 	MpesaGateway: StubMpesaClient,
+	PayUGateway: StubPayUClient,
+	PayPalGateway: StubPayPalClient,
+	BraintreeGateway: StubBraintreeClient,
 }
 # Provided by the host's Document, not by a field.
 HOST_METHODS = {"get_password", "is_dummy_password"}
@@ -42,7 +51,8 @@ def get_fields_read(gateway_class) -> set[str]:
 
 @pytest.mark.parametrize("gateway_class", GATEWAYS)
 def test_credential_fields_name_every_field_the_connector_reads(gateway_class):
-	assert get_fields_read(gateway_class) == set(gateway_class.credential_fields)
+	fields = {*gateway_class.credential_fields, *gateway_class.optional_credential_fields}
+	assert get_fields_read(gateway_class) | set(gateway_class.optional_credential_fields) == fields
 
 
 @pytest.mark.parametrize(("gateway_class", "stub_class"), GATEWAYS.items())
