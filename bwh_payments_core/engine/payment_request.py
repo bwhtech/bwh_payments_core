@@ -2,7 +2,7 @@ import frappe
 from frappe import _
 from frappe.utils.data import cstr, flt, now_datetime, time_diff_in_seconds
 
-from bwh_payments_core.connectors import GatewayRefusedError, PaidNotConfirmedError
+from bwh_payments_core.connectors import GatewayRefundFailedError, GatewayRefusedError, PaidNotConfirmedError
 from bwh_payments_core.currency import get_minor_unit_exponent
 from bwh_payments_core.engine import DEFAULT_DOCTYPES, Doctypes
 from bwh_payments_core.engine.checkout import get_return_url
@@ -323,13 +323,17 @@ class GatewayPaymentRequestMixin:
 			raise refusal
 		return refund
 
-	def dispatch_refund(self, settings, refund) -> Exception | None:
+	def dispatch_refund(self, settings, refund, resend: bool = False) -> Exception | None:
 		"""Send the refund and apply the answer. A refusal fails the refund and is returned. With no answer,
-		the refund stays Pending and keeps its amount reserved, so the money cannot go back twice."""
+		or a refused resend, it stays Pending and keeps its amount reserved, so the money cannot go back twice."""
 		try:
 			result = self.send_refund(settings, refund)
 		except Exception as error:
 			if is_refusal(settings, error):
+				if resend and not isinstance(error, GatewayRefundFailedError):
+					frappe.clear_last_message()
+					refund.hold_refused_resend(str(error))
+					return None
 				refund.mark_failed(str(error))
 				return error
 			frappe.clear_last_message()
@@ -373,15 +377,21 @@ class GatewayPaymentRequestMixin:
 		settings = settings or self.get_gateway_settings()
 		if not settings.idempotent_refunds:
 			return
-		for name in self.get_unanswered_refunds():
-			if self.dispatch_refund(settings, frappe.get_doc(self.doctypes.refund, name)):
+		# An error marks a refund held after a refused resend.
+		for name in self.get_unanswered_refunds(error=["is", "not set"]):
+			if self.dispatch_refund(settings, frappe.get_doc(self.doctypes.refund, name), resend=True):
 				# The refund is now Failed with its reason; the others still have to be sent.
 				frappe.clear_last_message()
 
-	def get_unanswered_refunds(self) -> list[str]:
+	def get_unanswered_refunds(self, **filters) -> list[str]:
 		return frappe.get_all(
 			self.doctypes.refund,
-			filters={"payment_request": self.name, "refund_id": ["is", "not set"], "status": "Pending"},
+			filters={
+				"payment_request": self.name,
+				"refund_id": ["is", "not set"],
+				"status": "Pending",
+				**filters,
+			},
 			pluck="name",
 		)
 

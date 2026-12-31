@@ -9,7 +9,7 @@ from frappe import _
 from frappe.utils import validate_email_address
 from frappe.utils.data import flt
 
-from bwh_payments_core.connectors import GatewayRefusedError
+from bwh_payments_core.connectors import GatewayRefundFailedError, GatewayRefusedError
 from bwh_payments_core.connectors.razorpay.base import (
 	BaseRazorpayClient,
 	RazorpayPaymentLink,
@@ -210,7 +210,9 @@ class RazorpayGateway(PaymentGatewayBase):
 		)
 		status = read_refund_status(refund)
 		if status == RAZORPAY_FAILED_REFUND_STATUS:
-			frappe.throw(_("Refund failed with status: {0}").format(refund.status), exc=GatewayRefusedError)
+			frappe.throw(
+				_("Refund failed with status: {0}").format(refund.status), exc=GatewayRefundFailedError
+			)
 
 		if refund.amount is not None:
 			amount = flt(from_minor_units(refund.amount, currency))

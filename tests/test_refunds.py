@@ -215,3 +215,46 @@ def test_the_live_refund_carries_its_key(monkeypatch):
 	assert calls[0]["headers"]["X-Refund-Idempotency"] == "refund-0001"
 	assert calls[0]["json"] == {"amount": 20000}
 	assert calls[0]["timeout"] == 30
+
+
+def refuse_requests(*args, **kwargs):
+	live.throw_request_error("refund", http_error(401))
+
+
+def test_a_refused_resend_keeps_the_refund_pending_and_its_amount_reserved(refunds, monkeypatch):
+	payment_request = PaidRequest(1000)
+	StubRazorpayClient.lose_next_refund_answer = True
+	refund = payment_request.create_refund()
+
+	with monkeypatch.context() as patch:
+		patch.setattr(StubRazorpayClient, "create_refund", refuse_requests)
+		payment_request.sync_refunds()
+	payment_request.sync_refunds()
+
+	assert (refund.status, refund.refund_id) == ("Pending", None)
+	assert "rejected" in refund.error
+	with pytest.raises(frappe.ValidationError):
+		payment_request.create_refund(1000)
+	assert len(StubRazorpayClient.created_refunds) == 1
+
+
+def test_a_refused_first_send_fails_the_refund(refunds, monkeypatch):
+	payment_request = PaidRequest(1000)
+	monkeypatch.setattr(StubRazorpayClient, "create_refund", refuse_requests)
+
+	with pytest.raises(GatewayRefusedError):
+		payment_request.create_refund(200)
+
+	assert [refund.status for refund in refunds.values()] == ["Failed"]
+
+
+def test_a_refund_the_gateway_reports_failed_on_a_resend_is_failed(refunds):
+	payment_request = PaidRequest(1000)
+	StubRazorpayClient.lose_next_refund_answer = True
+	refund = payment_request.create_refund(200)
+	StubRazorpayClient.set_refund_status(next(iter(StubRazorpayClient.refunds)), "failed")
+
+	payment_request.sync_refunds()
+
+	assert refund.status == "Failed"
+	assert payment_request.get_remaining_refundable_amount() == 1000

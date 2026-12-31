@@ -30,6 +30,7 @@ class PaymentGatewayBase(ABC):
 	# `refund_payment` also takes `idempotency_key` (the same key always names the same refund) and
 	# `transaction_ref` (the settled payment's id, when known). Only `GatewayRefusedError` fails such a
 	# refund: after any other error the gateway may have made it, so it stays Pending and is sent again.
+	# A refused resend is held as Pending; only `GatewayRefundFailedError` fails it.
 	idempotent_refunds: bool = False
 
 	@abstractmethod
